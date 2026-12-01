@@ -26,6 +26,7 @@ import type {
   RenderableInput,
   SaveConversationInput,
   SaveConversationResponse,
+  SteerResult,
   ServeOptions,
   ThreadMessage,
   StreamHooks,
@@ -33,6 +34,9 @@ import type {
 } from "./types.js";
 import { logger } from "./logger.js";
 import { agentFilesDir, runInTurn } from "./attach-file.js";
+
+/** PlatformFeedback.steer, which @astropods/messaging types from the next release. */
+type SteerFeedback = PlatformFeedback & { steer?: { messageId: string; content: string } };
 
 /** On-disk suffix the files store uses for API-managed uploads (see the sidecar's
  *  FSStore). Inbound attachments are always API uploads, so the blob for key K is
@@ -237,6 +241,11 @@ export class MessagingBridge {
     // Listen for incoming messages
     this.stream.on("response", (response: AgentResponse) => {
       if (response.feedback) {
+        const steer = (response.feedback as SteerFeedback).steer;
+        if (steer) {
+          this.handleSteer(response.feedback.conversationId, steer);
+          return;
+        }
         if (response.feedback.renderableResponse) {
           this.handleRenderableResponse(
             response.feedback.conversationId,
@@ -340,6 +349,9 @@ export class MessagingBridge {
     const trace = () => (traceContext ? { traceContext } : undefined);
 
     return {
+      onSteerDelivered: (messageId: string) => {
+        this.reportSteer(conversationId, messageId, { delivered: true });
+      },
       onTraceContext: (tc) => {
         if (!tc?.traceparent) return;
         traceContext = tc;
@@ -766,6 +778,36 @@ export class MessagingBridge {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  // Steered messages whose delivery was already reported in stream order.
+  private reportedSteers = new Set<string>();
+
+  private handleSteer(conversationId: string, steer: { messageId: string; content: string }): void {
+    const id = steer.messageId;
+    if (!this.adapter.steer) {
+      this.reportSteer(conversationId, id, { delivered: false, reason: "unsupported" });
+      return;
+    }
+    this.adapter
+      .steer(conversationId, { id, content: steer.content })
+      .then((result) => this.reportSteer(conversationId, id, result))
+      .catch((error) => {
+        logger.warn({ err: error, conversationId }, "Steer failed");
+        this.reportSteer(conversationId, id, { delivered: false, reason: "error" });
+      });
+  }
+
+  private reportSteer(conversationId: string, messageId: string, result: SteerResult): void {
+    if (this.reportedSteers.has(messageId)) {
+      this.reportedSteers.delete(messageId);
+      return;
+    }
+    if (result.delivered) this.reportedSteers.add(messageId);
+    this.stream?.sendAgentResponse({
+      conversationId,
+      steerOutcome: { messageId, delivered: result.delivered, reason: result.reason ?? "" },
+    } as AgentResponse);
   }
 
   /**

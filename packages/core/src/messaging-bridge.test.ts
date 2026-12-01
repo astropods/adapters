@@ -2232,4 +2232,69 @@ describe("getThreadHistory", () => {
     expect(messages.map((m) => m.content)).toEqual(["first", "second"]);
     expect(messages[0].user.username).toBe("Ada");
   });
+
+  describe("steering", () => {
+    function emitSteer(conversationId: string, messageId: string, content: string) {
+      mockResponseHandlers[0]({
+        conversationId,
+        feedback: { conversationId, steer: { messageId, content } },
+      } as any);
+    }
+    function steerOutcomes(): any[] {
+      return mockSendAgentResponseCalls.filter((r) => (r as any).steerOutcome).map((r) => (r as any).steerOutcome);
+    }
+
+    test("a steer reaches the adapter and its outcome goes back to the platform", async () => {
+      const received: any[] = [];
+      const adapter = createMockAdapter({
+        steer: async (conversationId, message) => {
+          received.push({ conversationId, ...message });
+          return { delivered: false, reason: "finished" };
+        },
+      });
+      const bridge = new MessagingBridge(adapter, { serverAddress: "test:9090" });
+      await bridge.start();
+
+      emitSteer("conv-s1", "m-1", "use 2025");
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(received).toEqual([{ conversationId: "conv-s1", id: "m-1", content: "use 2025" }]);
+      expect(steerOutcomes()).toEqual([{ messageId: "m-1", delivered: false, reason: "finished" }]);
+    });
+
+    test("a delivery reported in stream order is sent once", async () => {
+      const adapter = createMockAdapter({
+        stream: async (_p, hooks) => {
+          await new Promise((r) => setTimeout(r, 5));
+          hooks.onSteerDelivered!("m-2");
+        },
+        steer: async () => {
+          await new Promise((r) => setTimeout(r, 20));
+          return { delivered: true };
+        },
+      });
+      const bridge = new MessagingBridge(adapter, { serverAddress: "test:9090" });
+      await bridge.start();
+
+      mockResponseHandlers[0]({
+        conversationId: "conv-s2",
+        incomingMessage: { conversationId: "conv-s2", content: "hi", platform: "web", user: { id: "u" } },
+      } as any);
+      emitSteer("conv-s2", "m-2", "faster");
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(steerOutcomes()).toEqual([{ messageId: "m-2", delivered: true, reason: "" }]);
+    });
+
+    test("an adapter without steer reports every steer undelivered", async () => {
+      const bridge = new MessagingBridge(createMockAdapter(), { serverAddress: "test:9090" });
+      await bridge.start();
+
+      emitSteer("conv-s3", "m-3", "hello");
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(steerOutcomes()).toEqual([{ messageId: "m-3", delivered: false, reason: "unsupported" }]);
+    });
+  });
 });
+
