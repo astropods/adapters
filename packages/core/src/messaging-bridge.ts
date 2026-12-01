@@ -38,6 +38,8 @@ import { agentFilesDir, runInTurn } from "./attach-file.js";
 /** PlatformFeedback.steer, which @astropods/messaging types from the next release. */
 type SteerFeedback = PlatformFeedback & { steer?: { messageId: string; content: string } };
 
+type PendingSteer = { conversationId: string; turn?: AbortController; reported: boolean };
+
 /** On-disk suffix the files store uses for API-managed uploads (see the sidecar's
  *  FSStore). Inbound attachments are always API uploads, so the blob for key K is
  *  at <AGENT_FILES_DIR>/<K>.blob. */
@@ -179,6 +181,8 @@ export class MessagingBridge {
       reject: (e: Error) => void;
     }
   >();
+  // By message id, only for steers that arrive during a turn.
+  private pendingSteers = new Map<string, PendingSteer>();
 
   constructor(adapter: AgentAdapter, options?: ServeOptions) {
     this.adapter = adapter;
@@ -350,7 +354,8 @@ export class MessagingBridge {
 
     return {
       onSteerDelivered: (messageId: string) => {
-        this.reportSteer(conversationId, messageId, { delivered: true });
+        const pending = this.pendingSteers.get(messageId);
+        if (pending) this.reportSteer(messageId, pending, { delivered: true });
       },
       onTraceContext: (tc) => {
         if (!tc?.traceparent) return;
@@ -676,6 +681,9 @@ export class MessagingBridge {
         if (this.abortControllers.get(conversationId) === controller) {
           this.abortControllers.delete(conversationId);
         }
+        for (const [id, pending] of this.pendingSteers) {
+          if (pending.turn === controller) this.pendingSteers.delete(id);
+        }
       });
   }
 
@@ -780,32 +788,32 @@ export class MessagingBridge {
     });
   }
 
-  // Steered messages whose delivery was already reported in stream order.
-  private reportedSteers = new Set<string>();
-
   private handleSteer(conversationId: string, steer: { messageId: string; content: string }): void {
     const id = steer.messageId;
+    const pending: PendingSteer = {
+      conversationId,
+      turn: this.abortControllers.get(conversationId),
+      reported: false,
+    };
     if (!this.adapter.steer) {
-      this.reportSteer(conversationId, id, { delivered: false, reason: "unsupported" });
+      this.reportSteer(id, pending, { delivered: false, reason: "unsupported" });
       return;
     }
-    this.adapter
-      .steer(conversationId, { id, content: steer.content })
-      .then((result) => this.reportSteer(conversationId, id, result))
+    if (pending.turn) this.pendingSteers.set(id, pending);
+    (async () => this.adapter.steer!(conversationId, { id, content: steer.content }))()
+      .then((result) => this.reportSteer(id, pending, result))
       .catch((error) => {
         logger.warn({ err: error, conversationId }, "Steer failed");
-        this.reportSteer(conversationId, id, { delivered: false, reason: "error" });
+        this.reportSteer(id, pending, { delivered: false, reason: "error" });
       });
   }
 
-  private reportSteer(conversationId: string, messageId: string, result: SteerResult): void {
-    if (this.reportedSteers.has(messageId)) {
-      this.reportedSteers.delete(messageId);
-      return;
-    }
-    if (result.delivered) this.reportedSteers.add(messageId);
+  private reportSteer(messageId: string, pending: PendingSteer, result: SteerResult): void {
+    if (this.pendingSteers.get(messageId) === pending) this.pendingSteers.delete(messageId);
+    if (pending.reported) return;
+    pending.reported = true;
     this.stream?.sendAgentResponse({
-      conversationId,
+      conversationId: pending.conversationId,
       steerOutcome: { messageId, delivered: result.delivered, reason: result.reason ?? "" },
     } as AgentResponse);
   }
@@ -895,6 +903,7 @@ export class MessagingBridge {
       );
     }
     this.pendingRenderables.clear();
+    this.pendingSteers.clear();
 
     if (this.shutdownHandler) {
       process.removeListener("SIGINT", this.shutdownHandler);

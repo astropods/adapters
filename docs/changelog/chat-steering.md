@@ -6,9 +6,9 @@ A chat user can now add a message to an agent's reply while it runs. The messagi
 
 ## Design
 
-**Core.** `AgentAdapter.steer(conversationId, { id, content })` is optional and returns `{ delivered, reason? }`. An adapter that implements it sets `AgentConfig.supportsSteering`, and the sidecar sends steers only to such agents. The bridge routes each `PlatformFeedback.steer` to `steer()`. It answers `unsupported` when the adapter has no `steer()`, and `error` when the call throws.
+**Core.** `AgentAdapter.steer(conversationId, { id, content })` is optional and returns `{ delivered, reason? }`. An adapter that implements it sets `AgentConfig.supportsSteering`, and the sidecar sends steers only to such agents. The bridge routes each `PlatformFeedback.steer` to `steer()`. It answers `unsupported` when the adapter has no `steer()`, and `error` when the call throws or its promise rejects.
 
-The bridge reports each outcome as `AgentResponse.steerOutcome`, once per message. The sidecar uses a delivered outcome to place the user row in the reply, so it must arrive before the output of the model call that took the message. `StreamHooks.onSteerDelivered(messageId)` lets an adapter report it at that point in the stream. The bridge then drops the later report from `steer()`'s promise for the same message.
+The bridge reports each outcome as `AgentResponse.steerOutcome`, once per message. The sidecar uses a delivered outcome to place the user row in the reply, so it must arrive before the output of the model call that took the message. `StreamHooks.onSteerDelivered(messageId)` lets an adapter report it at that point in the stream. The bridge sends the first of the two reports for a message and drops the other. It tracks a steer only while the turn it arrived in runs. An adapter without the hook, or a `steer()` promise that never settles, leaves no state behind.
 
 **AI SDK.** On ai 7, `stream()` creates a steering object with `experimental_createSteering()` and passes it as `experimental_steering`. `steer()` hands the message to that object, which adds it before the next step's model call. The `steering-message` stream part calls `onSteerDelivered`, which comes before the step's output. With no running turn, `steer()` answers `no-run`, and on ai 6 the adapter does not report `supportsSteering`.
 
