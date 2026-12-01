@@ -1,8 +1,11 @@
-import type { Agent, ModelMessage, ToolSet } from "ai";
+import * as ai from "ai";
+import type { Agent, Experimental_Steering, ModelMessage, ToolSet } from "ai";
 import type { AgentConfig as MessagingAgentConfig } from "@astropods/messaging";
 import type {
   AgentAdapter,
   AgentConfig,
+  SteerInput,
+  SteerResult,
   StreamHooks,
   StreamOptions,
 } from "@astropods/adapter-core";
@@ -34,6 +37,11 @@ export interface AISDKAdapterOptions<CALL_OPTIONS = never> {
   maxConversations?: number;
 }
 
+/** Steering arrived as experimental in ai 7; on older versions it is undefined. */
+const createSteering = (ai as Record<string, unknown>).experimental_createSteering as
+  | (() => Experimental_Steering)
+  | undefined;
+
 export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
   implements AgentAdapter
 {
@@ -43,6 +51,7 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
   private readonly callOptions?: (options: StreamOptions) => CALL_OPTIONS;
   private readonly history: ConversationHistory | undefined;
   private readonly models: string[] | undefined;
+  private readonly steering = new Map<string, Experimental_Steering>();
 
   constructor(
     private agent: Agent<CALL_OPTIONS, TOOLS, any>,
@@ -105,12 +114,16 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
     let failed = false;
     let aborted = false;
 
+    const steering = conversationId ? createSteering?.() : undefined;
+    if (steering) this.steering.set(conversationId, steering);
+
     try {
-      const input = history
+      const base = history
         ? { messages: [...history.messages(conversationId), turn], abortSignal: options.signal }
         : images.length > 0
           ? { messages: [turn], abortSignal: options.signal }
           : { prompt: text, abortSignal: options.signal };
+      const input = steering ? { ...base, experimental_steering: steering } : base;
       // `options` is required or forbidden depending on CALL_OPTIONS, which a
       // generic class cannot narrow.
       const result = await this.agent.stream(
@@ -129,6 +142,10 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
         switch (part.type) {
           case "text-delta":
             hooks.onChunk(part.text);
+            break;
+
+          case "steering-message":
+            hooks.onSteerDelivered?.(part.id);
             break;
 
           case "reasoning-start":
@@ -194,7 +211,18 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
     } catch (err) {
       if (history && !options.signal?.aborted) history.shrink(conversationId);
       throw err;
+    } finally {
+      if (steering && this.steering.get(conversationId) === steering) this.steering.delete(conversationId);
     }
+  }
+
+  async steer(conversationId: string, message: SteerInput): Promise<SteerResult> {
+    const steering = this.steering.get(conversationId);
+    if (!steering) return { delivered: false, reason: "no-run" };
+    const outcome = await steering.steer(message.content, { id: message.id });
+    return outcome.type === "delivered"
+      ? { delivered: true }
+      : { delivered: false, reason: outcome.reason };
   }
 
   getConfig(): AgentConfig {
@@ -220,15 +248,27 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
       // With memory off the agent keeps its own, which the adapter cannot reset.
       supportsHistory: this.history !== undefined,
       supportsFiles: this.supportsFiles,
+      supportsSteering: createSteering !== undefined,
       ...(this.models ? { models: this.models } : {}),
     };
   }
 }
 
-/** Every step's messages. `responseMessages` exists from ai 7; on 6, `response.messages` holds them. */
+/** A steered user message goes before the step that received it. ai 6 has `response.messages`, not `responseMessages`. */
 async function responseMessages(result: object): Promise<ModelMessage[]> {
+  if ("steps" in result) {
+    const steps = (await (result as { steps: PromiseLike<SteppedResult[]> }).steps) ?? [];
+    if (steps.some((step) => (step.experimental_steeringMessages?.length ?? 0) > 0)) {
+      return steps.flatMap((step) => [...(step.experimental_steeringMessages ?? []), ...step.response.messages]);
+    }
+  }
   if ("responseMessages" in result) {
     return await (result as { responseMessages: PromiseLike<ModelMessage[]> }).responseMessages;
   }
   return (await (result as { response: PromiseLike<{ messages: ModelMessage[] }> }).response).messages;
+}
+
+interface SteppedResult {
+  experimental_steeringMessages?: ModelMessage[];
+  response: { messages: ModelMessage[] };
 }

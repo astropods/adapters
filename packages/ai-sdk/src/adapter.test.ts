@@ -687,7 +687,7 @@ describe("AISDKAdapter history rules", () => {
     await adapter.stream("first", createHooks(), defaultOptions);
     await adapter.stream("second", createHooks(), defaultOptions);
 
-    expect(calls[1]).toEqual({ prompt: "second", abortSignal: undefined });
+    expect(calls[1]).toEqual({ prompt: "second", abortSignal: undefined, experimental_steering: expect.any(Object) });
   });
 
   test("maxTurns: 0 turns history off", async () => {
@@ -991,5 +991,87 @@ describe("attachments", () => {
   test("reports supportsFiles in its config", () => {
     expect(new AISDKAdapter(fakeAgent([]), { supportsFiles: true }).getConfig().supportsFiles).toBe(true);
     expect(new AISDKAdapter(fakeAgent([])).getConfig().supportsFiles).toBe(false);
+  });
+});
+
+describe("AISDKAdapter steering on a real ToolLoopAgent", () => {
+  const finish = (unified: string) => ({
+    type: "finish",
+    finishReason: { unified, raw: undefined },
+    usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
+  });
+
+  async function steerableAgent(onTool: () => Promise<void>) {
+    const { ToolLoopAgent, jsonSchema, simulateReadableStream, stepCountIs, tool } = await import("ai");
+    const { MockLanguageModelV4 } = await import("ai/test");
+    const prompts: any[] = [];
+    const model = new MockLanguageModelV4({
+      doStream: async ({ prompt }: any) => {
+        prompts.push(prompt);
+        const chunks =
+          prompts.length === 1
+            ? [{ type: "tool-call", toolCallId: "c1", toolName: "lookup", input: "{}" }, finish("tool-calls")]
+            : [
+                { type: "text-start", id: "t-0" },
+                { type: "text-delta", id: "t-0", delta: `answer ${prompts.length}` },
+                { type: "text-end", id: "t-0" },
+                finish("stop"),
+              ];
+        return { stream: simulateReadableStream({ chunks: chunks as any }) };
+      },
+    });
+    const lookup = tool({
+      description: "Look up",
+      inputSchema: jsonSchema({ type: "object", properties: {} }),
+      execute: async () => {
+        await onTool();
+        return "done";
+      },
+    });
+    return { agent: new ToolLoopAgent({ model, tools: { lookup }, stopWhen: stepCountIs(5) }), prompts };
+  }
+
+  test("a steer during a tool call reaches the next model call and is reported before its output", async () => {
+    let adapter!: AISDKAdapter<any, any>;
+    let outcome: Promise<unknown> | undefined;
+    const { agent, prompts } = await steerableAgent(async () => {
+      outcome = adapter.steer("conv-1", { id: "s-1", content: "use the 2025 numbers" });
+    });
+    adapter = new AISDKAdapter(agent as any);
+    const order: string[] = [];
+    const hooks = {
+      ...createHooks(),
+      onChunk: (text: string) => order.push(`chunk:${text}`),
+      onSteerDelivered: (id: string) => order.push(`steer:${id}`),
+    };
+
+    await adapter.stream("look it up", hooks, defaultOptions);
+
+    expect(await outcome).toEqual({ delivered: true });
+    expect(order).toEqual(["steer:s-1", "chunk:answer 2"]);
+    expect(JSON.stringify(prompts[1])).toContain("use the 2025 numbers");
+    expect(adapter.getConfig().supportsSteering).toBe(true);
+  });
+
+  test("the steered message stays in the conversation's memory, before the step that read it", async () => {
+    let adapter!: AISDKAdapter<any, any>;
+    const { agent, prompts } = await steerableAgent(async () => {
+      void adapter.steer("conv-1", { id: "s-1", content: "use the 2025 numbers" });
+    });
+    adapter = new AISDKAdapter(agent as any);
+
+    await adapter.stream("look it up", createHooks(), defaultOptions);
+    await adapter.stream("thanks", createHooks(), defaultOptions);
+
+    const followUp = JSON.stringify(prompts.at(-1));
+    expect(followUp.indexOf("use the 2025 numbers")).toBeGreaterThan(followUp.indexOf("look it up"));
+    expect(followUp.indexOf("use the 2025 numbers")).toBeLessThan(followUp.indexOf("answer 2"));
+  });
+
+  test("a steer with no running turn is reported undelivered", async () => {
+    const { agent } = await steerableAgent(async () => {});
+    const adapter = new AISDKAdapter(agent as any);
+
+    expect(await adapter.steer("conv-1", { id: "s-1", content: "hello" })).toEqual({ delivered: false, reason: "no-run" });
   });
 });
