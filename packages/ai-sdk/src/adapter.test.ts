@@ -1001,23 +1001,32 @@ describe("AISDKAdapter steering on a real ToolLoopAgent", () => {
     usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
   });
 
-  async function steerableAgent(onTool: () => Promise<void>) {
+  async function steerableAgent(
+    onTool: () => Promise<void>,
+    whileAnswering: (call: number) => Promise<void> = async () => {}
+  ) {
     const { ToolLoopAgent, jsonSchema, simulateReadableStream, stepCountIs, tool } = await import("ai");
     const { MockLanguageModelV4 } = await import("ai/test");
     const prompts: any[] = [];
     const model = new MockLanguageModelV4({
       doStream: async ({ prompt }: any) => {
         prompts.push(prompt);
-        const chunks =
-          prompts.length === 1
-            ? [{ type: "tool-call", toolCallId: "c1", toolName: "lookup", input: "{}" }, finish("tool-calls")]
-            : [
-                { type: "text-start", id: "t-0" },
-                { type: "text-delta", id: "t-0", delta: `answer ${prompts.length}` },
-                { type: "text-end", id: "t-0" },
-                finish("stop"),
-              ];
-        return { stream: simulateReadableStream({ chunks: chunks as any }) };
+        const call = prompts.length;
+        if (call === 1) {
+          const chunks = [{ type: "tool-call", toolCallId: "c1", toolName: "lookup", input: "{}" }, finish("tool-calls")];
+          return { stream: simulateReadableStream({ chunks: chunks as any }) };
+        }
+        const stream = new ReadableStream<any>({
+          async start(controller) {
+            controller.enqueue({ type: "text-start", id: "t-0" });
+            controller.enqueue({ type: "text-delta", id: "t-0", delta: `answer ${call}` });
+            await whileAnswering(call);
+            controller.enqueue({ type: "text-end", id: "t-0" });
+            controller.enqueue(finish("stop"));
+            controller.close();
+          },
+        });
+        return { stream };
       },
     });
     const lookup = tool({
@@ -1055,17 +1064,65 @@ describe("AISDKAdapter steering on a real ToolLoopAgent", () => {
 
   test("the steered message stays in the conversation's memory, before the step that read it", async () => {
     let adapter!: AISDKAdapter<any, any>;
-    const { agent, prompts } = await steerableAgent(async () => {
+    const { agent } = await steerableAgent(async () => {
       void adapter.steer("conv-1", { id: "s-1", content: "use the 2025 numbers" });
     });
+    const calls: any[] = [];
+    const stream = agent.stream.bind(agent);
+    agent.stream = (params: any) => {
+      calls.push(params);
+      return stream(params);
+    };
     adapter = new AISDKAdapter(agent as any);
 
     await adapter.stream("look it up", createHooks(), defaultOptions);
     await adapter.stream("thanks", createHooks(), defaultOptions);
 
-    const followUp = JSON.stringify(prompts.at(-1));
-    expect(followUp.indexOf("use the 2025 numbers")).toBeGreaterThan(followUp.indexOf("look it up"));
-    expect(followUp.indexOf("use the 2025 numbers")).toBeLessThan(followUp.indexOf("answer 2"));
+    expect(calls[1].messages, "memory holds each message once, in the order the model saw it").toEqual([
+      { role: "user", content: "look it up" },
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "c1", toolName: "lookup", input: {} }] },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "c1", toolName: "lookup", output: { type: "text", value: "done" } }],
+      },
+      { role: "user", content: "use the 2025 numbers" },
+      { role: "assistant", content: [{ type: "text", text: "answer 2" }] },
+      { role: "user", content: "thanks" },
+    ]);
+  });
+
+  test("a steer while the final answer streams is delivered in one more model call", async () => {
+    let adapter!: AISDKAdapter<any, any>;
+    let outcome: Promise<unknown> | undefined;
+    const { agent, prompts } = await steerableAgent(
+      async () => {},
+      async (call) => {
+        if (call !== 2) return;
+        await new Promise((r) => setTimeout(r, 0));
+        outcome = adapter.steer("conv-1", { id: "s-1", content: "use the 2025 numbers" });
+      }
+    );
+    adapter = new AISDKAdapter(agent as any);
+    const order: string[] = [];
+    const hooks = {
+      ...createHooks(),
+      onChunk: (text: string) => order.push(`chunk:${text}`),
+      onSteerDelivered: (id: string) => order.push(`steer:${id}`),
+    };
+
+    await adapter.stream("look it up", hooks, defaultOptions);
+
+    expect(await outcome, "a pending steer keeps the run going past a final answer").toEqual({ delivered: true });
+    expect(order, "the steer lands between the answer it arrived during and the answer to it").toEqual([
+      "chunk:answer 2",
+      "steer:s-1",
+      "chunk:answer 3",
+    ]);
+    expect(prompts, "the steer costs exactly one more model call").toHaveLength(3);
+    expect(prompts[2].at(-1), "the extra model call ends with the steered message").toEqual({
+      role: "user",
+      content: [{ type: "text", text: "use the 2025 numbers" }],
+    });
   });
 
   test("a steer with no running turn is reported undelivered", async () => {
