@@ -2316,7 +2316,7 @@ describe("steering", () => {
     expect(trackedSteers(bridge), "steer() answered, so no stream report can follow").toBe(0);
   });
 
-  test("a steer whose answer never comes is forgotten when its turn ends", async () => {
+  test("a steer whose answer never comes is reported undelivered when its turn ends", async () => {
     const adapter = createMockAdapter({
       stream: async () => {
         await sleep(20);
@@ -2332,8 +2332,11 @@ describe("steering", () => {
     expect(trackedSteers(bridge), "the running turn may still report the steer").toBe(1);
 
     await sleep(30);
-    expect(trackedSteers(bridge), "an ended turn cannot report the steer, so the bridge drops it").toBe(0);
-    expect(steerOutcomes()).toEqual([]);
+    expect(trackedSteers(bridge), "an ended turn cannot report the steer, so the bridge keeps no state for it").toBe(0);
+    expect(
+      steerOutcomes(),
+      "without an outcome the sidecar would hold the steer, so the turn's end reports it undelivered",
+    ).toEqual([{ messageId: "m-5", delivered: false, reason: "finished" }]);
   });
 
   test("a steer that throws synchronously is reported as an error", async () => {

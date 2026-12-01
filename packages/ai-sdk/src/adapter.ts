@@ -115,7 +115,9 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
     let aborted = false;
 
     const steering = conversationId ? createSteering?.() : undefined;
-    const run: SteeredRun | undefined = steering ? { steering, streamed: new Set(), waiting: new Map() } : undefined;
+    const run: SteeredRun | undefined = steering
+      ? { steering, streamed: new Set(), waiting: new Map(), ended: false }
+      : undefined;
     if (run) this.steering.set(conversationId, run);
 
     try {
@@ -215,8 +217,10 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
       throw err;
     } finally {
       if (run) {
+        run.ended = true;
         if (this.steering.get(conversationId) === run) this.steering.delete(conversationId);
-        for (const release of run.waiting.values()) release();
+        for (const settle of run.waiting.values()) settle(false);
+        run.waiting.clear();
       }
     }
   }
@@ -227,10 +231,11 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
     const outcome = await run.steering.steer(message.content, { id: message.id });
     if (outcome.type !== "delivered") return { delivered: false, reason: outcome.reason };
     // The SDK accepts a steer before its steering-message part streams; resolving then would report it ahead of the prior output.
-    if (!run.streamed.delete(message.id)) {
-      await new Promise<void>((resolve) => run.waiting.set(message.id, resolve));
-    }
-    return { delivered: true };
+    const streamed =
+      run.streamed.delete(message.id) ||
+      (!run.ended && (await new Promise<boolean>((settle) => run.waiting.set(message.id, settle))));
+    // A run that ended first never showed the model this message.
+    return streamed ? { delivered: true } : { delivered: false, reason: "finished" };
   }
 
   getConfig(): AgentConfig {
@@ -280,14 +285,15 @@ interface SteeredRun {
   steering: Experimental_Steering;
   // Steers whose steering-message part streamed before steer() asked, and steer() calls waiting for theirs.
   streamed: Set<string>;
-  waiting: Map<string, () => void>;
+  waiting: Map<string, (streamed: boolean) => void>;
+  ended: boolean;
 }
 
 function streamedSteer(run: SteeredRun, id: string): void {
-  const release = run.waiting.get(id);
-  if (release) {
+  const settle = run.waiting.get(id);
+  if (settle) {
     run.waiting.delete(id);
-    release();
+    settle(true);
   } else {
     run.streamed.add(id);
   }

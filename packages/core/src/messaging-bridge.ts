@@ -681,8 +681,9 @@ export class MessagingBridge {
         if (this.abortControllers.get(conversationId) === controller) {
           this.abortControllers.delete(conversationId);
         }
+        // A steer the turn never reported cannot join this reply, so it runs as the next turn.
         for (const [id, pending] of this.pendingSteers) {
-          if (pending.turn === controller) this.pendingSteers.delete(id);
+          if (pending.turn === controller) this.reportSteer(id, pending, { delivered: false, reason: "finished" });
         }
       });
   }

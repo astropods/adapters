@@ -1068,6 +1068,28 @@ describe("AISDKAdapter steering on a real ToolLoopAgent", () => {
     expect(adapter.getConfig().supportsSteering).toBe(true);
   });
 
+  test("a steer accepted while the turn is stopped is reported undelivered, so the platform runs it next", async () => {
+    let adapter!: AISDKAdapter<any, any>;
+    let outcome: Promise<unknown> | undefined;
+    const controller = new AbortController();
+    const { agent } = await steerableAgent(async () => {
+      outcome = adapter.steer("conv-1", { id: "s-stop", content: "never mind" });
+      await new Promise((r) => setTimeout(r, 5));
+      controller.abort();
+    });
+    adapter = new AISDKAdapter(agent as any);
+    const delivered: string[] = [];
+    const hooks = { ...createHooks(), onSteerDelivered: (id: string) => delivered.push(id) };
+
+    await adapter.stream("look it up", hooks, { ...defaultOptions, signal: controller.signal }).catch(() => {});
+
+    expect(
+      await outcome,
+      "the model never saw the message, and a delivered answer would drop it",
+    ).toMatchObject({ delivered: false });
+    expect(delivered).toEqual([]);
+  });
+
   test("the steered message stays in the conversation's memory, before the step that read it", async () => {
     let adapter!: AISDKAdapter<any, any>;
     const { agent } = await steerableAgent(async () => {
