@@ -51,7 +51,7 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
   private readonly callOptions?: (options: StreamOptions) => CALL_OPTIONS;
   private readonly history: ConversationHistory | undefined;
   private readonly models: string[] | undefined;
-  private readonly steering = new Map<string, Experimental_Steering>();
+  private readonly steering = new Map<string, SteeredRun>();
 
   constructor(
     private agent: Agent<CALL_OPTIONS, TOOLS, any>,
@@ -115,7 +115,8 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
     let aborted = false;
 
     const steering = conversationId ? createSteering?.() : undefined;
-    if (steering) this.steering.set(conversationId, steering);
+    const run: SteeredRun | undefined = steering ? { steering, streamed: new Set(), waiting: new Map() } : undefined;
+    if (run) this.steering.set(conversationId, run);
 
     try {
       const base = history
@@ -146,6 +147,7 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
 
           case "steering-message":
             hooks.onSteerDelivered?.(part.id);
+            if (run) streamedSteer(run, part.id);
             break;
 
           case "reasoning-start":
@@ -212,17 +214,23 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
       if (history && !options.signal?.aborted) history.shrink(conversationId);
       throw err;
     } finally {
-      if (steering && this.steering.get(conversationId) === steering) this.steering.delete(conversationId);
+      if (run) {
+        if (this.steering.get(conversationId) === run) this.steering.delete(conversationId);
+        for (const release of run.waiting.values()) release();
+      }
     }
   }
 
   async steer(conversationId: string, message: SteerInput): Promise<SteerResult> {
-    const steering = this.steering.get(conversationId);
-    if (!steering) return { delivered: false, reason: "no-run" };
-    const outcome = await steering.steer(message.content, { id: message.id });
-    return outcome.type === "delivered"
-      ? { delivered: true }
-      : { delivered: false, reason: outcome.reason };
+    const run = this.steering.get(conversationId);
+    if (!run) return { delivered: false, reason: "no-run" };
+    const outcome = await run.steering.steer(message.content, { id: message.id });
+    if (outcome.type !== "delivered") return { delivered: false, reason: outcome.reason };
+    // The SDK accepts a steer before its steering-message part streams; resolving then would report it ahead of the prior output.
+    if (!run.streamed.delete(message.id)) {
+      await new Promise<void>((resolve) => run.waiting.set(message.id, resolve));
+    }
+    return { delivered: true };
   }
 
   getConfig(): AgentConfig {
@@ -266,6 +274,23 @@ async function responseMessages(result: object): Promise<ModelMessage[]> {
     return await (result as { responseMessages: PromiseLike<ModelMessage[]> }).responseMessages;
   }
   return (await (result as { response: PromiseLike<{ messages: ModelMessage[] }> }).response).messages;
+}
+
+interface SteeredRun {
+  steering: Experimental_Steering;
+  // Steers whose steering-message part streamed before steer() asked, and steer() calls waiting for theirs.
+  streamed: Set<string>;
+  waiting: Map<string, () => void>;
+}
+
+function streamedSteer(run: SteeredRun, id: string): void {
+  const release = run.waiting.get(id);
+  if (release) {
+    run.waiting.delete(id);
+    release();
+  } else {
+    run.streamed.add(id);
+  }
 }
 
 interface SteppedResult {

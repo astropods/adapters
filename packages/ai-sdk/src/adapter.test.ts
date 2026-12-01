@@ -1043,11 +1043,14 @@ describe("AISDKAdapter steering on a real ToolLoopAgent", () => {
   test("a steer during a tool call reaches the next model call and is reported before its output", async () => {
     let adapter!: AISDKAdapter<any, any>;
     let outcome: Promise<unknown> | undefined;
+    const order: string[] = [];
     const { agent, prompts } = await steerableAgent(async () => {
-      outcome = adapter.steer("conv-1", { id: "s-1", content: "use the 2025 numbers" });
+      outcome = adapter.steer("conv-1", { id: "s-1", content: "use the 2025 numbers" }).then((result) => {
+        order.push("steer resolved");
+        return result;
+      });
     });
     adapter = new AISDKAdapter(agent as any);
-    const order: string[] = [];
     const hooks = {
       ...createHooks(),
       onChunk: (text: string) => order.push(`chunk:${text}`),
@@ -1057,7 +1060,10 @@ describe("AISDKAdapter steering on a real ToolLoopAgent", () => {
     await adapter.stream("look it up", hooks, defaultOptions);
 
     expect(await outcome).toEqual({ delivered: true });
-    expect(order).toEqual(["steer:s-1", "chunk:answer 2"]);
+    expect(
+      order,
+      "steer() resolves only once its steering-message part streams, so the bridge reports delivery in stream order",
+    ).toEqual(["steer:s-1", "steer resolved", "chunk:answer 2"]);
     expect(JSON.stringify(prompts[1])).toContain("use the 2025 numbers");
     expect(adapter.getConfig().supportsSteering).toBe(true);
   });
