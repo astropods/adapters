@@ -26,6 +26,7 @@ import type {
   RenderableInput,
   SaveConversationInput,
   SaveConversationResponse,
+  SteerResult,
   ServeOptions,
   ThreadMessage,
   StreamHooks,
@@ -33,6 +34,11 @@ import type {
 } from "./types.js";
 import { logger } from "./logger.js";
 import { agentFilesDir, runInTurn } from "./attach-file.js";
+
+/** PlatformFeedback.steer, which @astropods/messaging types from the next release. */
+type SteerFeedback = PlatformFeedback & { steer?: { messageId: string; content: string } };
+
+type PendingSteer = { conversationId: string; turn?: AbortController; reported: boolean };
 
 /** On-disk suffix the files store uses for API-managed uploads (see the sidecar's
  *  FSStore). Inbound attachments are always API uploads, so the blob for key K is
@@ -175,6 +181,8 @@ export class MessagingBridge {
       reject: (e: Error) => void;
     }
   >();
+  // By message id, only for steers that arrive during a turn.
+  private pendingSteers = new Map<string, PendingSteer>();
 
   constructor(adapter: AgentAdapter, options?: ServeOptions) {
     this.adapter = adapter;
@@ -237,6 +245,11 @@ export class MessagingBridge {
     // Listen for incoming messages
     this.stream.on("response", (response: AgentResponse) => {
       if (response.feedback) {
+        const steer = (response.feedback as SteerFeedback).steer;
+        if (steer) {
+          this.handleSteer(response.feedback.conversationId, steer);
+          return;
+        }
         if (response.feedback.renderableResponse) {
           this.handleRenderableResponse(
             response.feedback.conversationId,
@@ -340,6 +353,10 @@ export class MessagingBridge {
     const trace = () => (traceContext ? { traceContext } : undefined);
 
     return {
+      onSteerDelivered: (messageId: string) => {
+        const pending = this.pendingSteers.get(messageId);
+        if (pending) this.reportSteer(messageId, pending, { delivered: true });
+      },
       onTraceContext: (tc) => {
         if (!tc?.traceparent) return;
         traceContext = tc;
@@ -664,6 +681,10 @@ export class MessagingBridge {
         if (this.abortControllers.get(conversationId) === controller) {
           this.abortControllers.delete(conversationId);
         }
+        // A steer the turn never reported cannot join this reply, so it runs as the next turn.
+        for (const [id, pending] of this.pendingSteers) {
+          if (pending.turn === controller) this.reportSteer(id, pending, { delivered: false, reason: "finished" });
+        }
       });
   }
 
@@ -768,6 +789,36 @@ export class MessagingBridge {
     });
   }
 
+  private handleSteer(conversationId: string, steer: { messageId: string; content: string }): void {
+    const id = steer.messageId;
+    const pending: PendingSteer = {
+      conversationId,
+      turn: this.abortControllers.get(conversationId),
+      reported: false,
+    };
+    if (!this.adapter.steer) {
+      this.reportSteer(id, pending, { delivered: false, reason: "unsupported" });
+      return;
+    }
+    if (pending.turn) this.pendingSteers.set(id, pending);
+    (async () => this.adapter.steer!(conversationId, { id, content: steer.content }))()
+      .then((result) => this.reportSteer(id, pending, result))
+      .catch((error) => {
+        logger.warn({ err: error, conversationId }, "Steer failed");
+        this.reportSteer(id, pending, { delivered: false, reason: "error" });
+      });
+  }
+
+  private reportSteer(messageId: string, pending: PendingSteer, result: SteerResult): void {
+    if (this.pendingSteers.get(messageId) === pending) this.pendingSteers.delete(messageId);
+    if (pending.reported) return;
+    pending.reported = true;
+    this.stream?.sendAgentResponse({
+      conversationId: pending.conversationId,
+      steerOutcome: { messageId, delivered: result.delivered, reason: result.reason ?? "" },
+    } as AgentResponse);
+  }
+
   /**
    * Route an inbound RenderableResponse: settle the live awaiter if one exists
    * (UNSUPPORTED rejects, everything else resolves), otherwise hand it to the
@@ -853,6 +904,7 @@ export class MessagingBridge {
       );
     }
     this.pendingRenderables.clear();
+    this.pendingSteers.clear();
 
     if (this.shutdownHandler) {
       process.removeListener("SIGINT", this.shutdownHandler);

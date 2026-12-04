@@ -41,6 +41,25 @@ export interface StreamHooks {
    * then call this with the filename; the file is delivered on the END chunk.
    */
   onFile(file: OutgoingFile): void;
+  /**
+   * Report that a steered message joined the turn, before streaming any output of
+   * the model call that received it, so the platform places it between the reply's parts.
+   */
+  onSteerDelivered?(messageId: string): void;
+}
+
+/** A user message sent to a running turn. */
+export interface SteerInput {
+  /** Platform id of the message; pass it back to {@link StreamHooks.onSteerDelivered}. */
+  id: string;
+  content: string;
+}
+
+/** Whether a steered message joined the running turn. */
+export interface SteerResult {
+  delivered: boolean;
+  /** Why it did not, for example "finished". */
+  reason?: string;
 }
 
 /** A file attached to the incoming message — the user's context for this turn.
@@ -163,6 +182,8 @@ export type AgentConfig = MessagingAgentConfig & {
   supportsHistory?: boolean;
   /** Models a chat user can pick from, the first being the default. Two or more show a picker. */
   models?: string[];
+  /** The adapter implements {@link AgentAdapter.steer}. */
+  supportsSteering?: boolean;
 };
 
 /** Options for {@link StreamOptions.elicit}, the MCP-elicitation-shaped convenience. */
@@ -355,6 +376,13 @@ export interface AgentAdapter {
     conversationId: string,
     response: RenderableResponse
   ): void | Promise<void>;
+
+  /**
+   * Add a user message to the running turn before its next model call. Without it,
+   * or when it reports undelivered, the platform runs the message as the next turn.
+   * Set {@link AgentConfig.supportsSteering} when implemented.
+   */
+  steer?(conversationId: string, message: SteerInput): Promise<SteerResult>;
 }
 
 /** Options for the serve() entry point and MessagingBridge. */

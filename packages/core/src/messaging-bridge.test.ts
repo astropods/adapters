@@ -2232,4 +2232,135 @@ describe("getThreadHistory", () => {
     expect(messages.map((m) => m.content)).toEqual(["first", "second"]);
     expect(messages[0].user.username).toBe("Ada");
   });
+
+});
+
+describe("steering", () => {
+  beforeEach(resetMockState);
+
+  function emitSteer(conversationId: string, messageId: string, content: string) {
+    mockResponseHandlers[0]({
+      conversationId,
+      feedback: { conversationId, steer: { messageId, content } },
+    } as any);
+  }
+  function emitMessage(conversationId: string) {
+    mockResponseHandlers[0]({
+      conversationId,
+      incomingMessage: { conversationId, content: "hi", platform: "web", user: { id: "u" } },
+    } as any);
+  }
+  function steerOutcomes(): any[] {
+    return mockSendAgentResponseCalls.filter((r) => (r as any).steerOutcome).map((r) => (r as any).steerOutcome);
+  }
+  function trackedSteers(bridge: unknown): number {
+    return (bridge as { pendingSteers: Map<string, unknown> }).pendingSteers.size;
+  }
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  test("a steer reaches the adapter and its outcome goes back to the platform", async () => {
+    const received: any[] = [];
+    const adapter = createMockAdapter({
+      steer: async (conversationId, message) => {
+        received.push({ conversationId, ...message });
+        return { delivered: false, reason: "finished" };
+      },
+    });
+    const bridge = new MessagingBridge(adapter, { serverAddress: "test:9090" });
+    await bridge.start();
+
+    emitSteer("conv-s1", "m-1", "use 2025");
+    await sleep(10);
+
+    expect(received).toEqual([{ conversationId: "conv-s1", id: "m-1", content: "use 2025" }]);
+    expect(steerOutcomes()).toEqual([{ messageId: "m-1", delivered: false, reason: "finished" }]);
+  });
+
+  test("a delivery reported in stream order is sent once", async () => {
+    const adapter = createMockAdapter({
+      stream: async (_p, hooks) => {
+        await sleep(5);
+        hooks.onSteerDelivered!("m-2");
+      },
+      steer: async () => {
+        await sleep(20);
+        return { delivered: true };
+      },
+    });
+    const bridge = new MessagingBridge(adapter, { serverAddress: "test:9090" });
+    await bridge.start();
+
+    emitMessage("conv-s2");
+    emitSteer("conv-s2", "m-2", "faster");
+    await sleep(40);
+
+    expect(steerOutcomes()).toEqual([{ messageId: "m-2", delivered: true, reason: "" }]);
+    expect(trackedSteers(bridge), "both reports are in, so nothing is left to dedupe").toBe(0);
+  });
+
+  test("a delivery from an adapter that never calls onSteerDelivered is sent once and not kept", async () => {
+    const adapter = createMockAdapter({
+      stream: async () => {
+        await sleep(20);
+      },
+      steer: async () => ({ delivered: true }),
+    });
+    const bridge = new MessagingBridge(adapter, { serverAddress: "test:9090" });
+    await bridge.start();
+
+    emitMessage("conv-s4");
+    emitSteer("conv-s4", "m-4", "faster");
+    await sleep(5);
+
+    expect(steerOutcomes()).toEqual([{ messageId: "m-4", delivered: true, reason: "" }]);
+    expect(trackedSteers(bridge), "steer() answered, so no stream report can follow").toBe(0);
+  });
+
+  test("a steer whose answer never comes is reported undelivered when its turn ends", async () => {
+    const adapter = createMockAdapter({
+      stream: async () => {
+        await sleep(20);
+      },
+      steer: () => new Promise(() => {}),
+    });
+    const bridge = new MessagingBridge(adapter, { serverAddress: "test:9090" });
+    await bridge.start();
+
+    emitMessage("conv-s5");
+    emitSteer("conv-s5", "m-5", "faster");
+    await sleep(5);
+    expect(trackedSteers(bridge), "the running turn may still report the steer").toBe(1);
+
+    await sleep(30);
+    expect(trackedSteers(bridge), "an ended turn cannot report the steer, so the bridge keeps no state for it").toBe(0);
+    expect(
+      steerOutcomes(),
+      "without an outcome the sidecar would hold the steer, so the turn's end reports it undelivered",
+    ).toEqual([{ messageId: "m-5", delivered: false, reason: "finished" }]);
+  });
+
+  test("a steer that throws synchronously is reported as an error", async () => {
+    const adapter = createMockAdapter({
+      steer: () => {
+        throw new Error("boom");
+      },
+    });
+    const bridge = new MessagingBridge(adapter, { serverAddress: "test:9090" });
+    await bridge.start();
+
+    expect(() => emitSteer("conv-s6", "m-6", "faster"), "the throw must not escape the stream listener").not.toThrow();
+    await sleep(5);
+
+    expect(steerOutcomes()).toEqual([{ messageId: "m-6", delivered: false, reason: "error" }]);
+  });
+
+  test("an adapter without steer reports every steer undelivered", async () => {
+    const bridge = new MessagingBridge(createMockAdapter(), { serverAddress: "test:9090" });
+    await bridge.start();
+
+    emitSteer("conv-s3", "m-3", "hello");
+    await sleep(10);
+
+    expect(steerOutcomes()).toEqual([{ messageId: "m-3", delivered: false, reason: "unsupported" }]);
+  });
 });

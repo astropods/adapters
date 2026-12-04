@@ -14,6 +14,8 @@ export type {
   ThreadMessage,
   TraceContext,
   StreamHooks,
+  SteerInput,
+  SteerResult,
   StreamOptions,
   ServeOptions,
 } from "./types.js";
