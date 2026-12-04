@@ -195,6 +195,11 @@ export class MastraAdapter implements AgentAdapter {
       requestContext,
       tracingOptions: {
         metadata: {
+          // Mastra exports metadata as mastra.metadata.<key>. The Astro
+          // collector reads the trace user from mastra.metadata.userId, then
+          // mastra.metadata.resourceId. In a channel the resource is the
+          // conversation, so without userId the trace is filed under it.
+          userId: traceUserId,
           "langfuse.user.id": traceUserId,
           "langfuse.session.id": options.conversationId,
         },
