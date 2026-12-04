@@ -1007,7 +1007,42 @@ describe("MastraAdapter", () => {
         tracingOptions?: { metadata?: Record<string, string> };
       };
       expect(callOpts?.tracingOptions?.metadata?.["langfuse.user.id"]).toBe("anonymous");
+      expect(callOpts?.tracingOptions?.metadata?.userId).toBe("anonymous");
       expect(callOpts?.memory?.resource).toBe("");
+    });
+
+    test("a channel mention traces the user while memory stays with the conversation", async () => {
+      // The collector reads mastra.metadata.userId before resourceId. In a
+      // channel the resource is the conversation, so userId is what keeps the
+      // trace on the person who asked.
+      const agent = new Agent({
+        id: "test",
+        name: "Test",
+        model: modelFromParts(textParts(["hi"])),
+        instructions: "test",
+      });
+      const originalStream = agent.stream.bind(agent);
+      const spy = mock((...args: Parameters<typeof originalStream>) => originalStream(...args));
+      (agent as { stream: typeof originalStream }).stream = spy as unknown as typeof originalStream;
+
+      const adapter = new MastraAdapter(agent);
+      await adapter.stream("hi", createHooks(), {
+        conversationId: "C1-1.1",
+        userId: "user_01ABC",
+        platformContext: {
+          messageId: "m",
+          channelId: "C1",
+          threadId: "1.1",
+          eventKind: "EVENT_KIND_APP_MENTION",
+        } as StreamOptions["platformContext"],
+      });
+
+      const callOpts = spy.mock.calls[0]?.[1] as {
+        memory?: { resource?: string };
+        tracingOptions?: { metadata?: Record<string, string> };
+      };
+      expect(callOpts?.tracingOptions?.metadata?.userId).toBe("user_01ABC");
+      expect(callOpts?.memory?.resource).toBe("C1-1.1");
     });
   });
 
