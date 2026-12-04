@@ -1881,6 +1881,7 @@ describe("trace context", () => {
         return { traceId: "t", spanId: "s", fullStream: (async function* () {})() };
       },
       getTools: () => ({}),
+      getMemory: async () => undefined,
     } as unknown as Parameters<typeof MastraAdapter.prototype.constructor>[0];
 
     const adapter = new MastraAdapter(agent as never);
@@ -1903,6 +1904,7 @@ describe("trace context", () => {
         return { traceId: "t", spanId: "s", fullStream: (async function* () {})() };
       },
       getTools: () => ({}),
+      getMemory: async () => undefined,
     } as unknown as Parameters<typeof MastraAdapter.prototype.constructor>[0];
 
     const adapter = new MastraAdapter(agent as never);
