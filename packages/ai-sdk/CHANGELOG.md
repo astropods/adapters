@@ -3,6 +3,21 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.6.2](https://github.com/astropods/adapters/compare/@astropods/adapter-ai-sdk@0.6.1...@astropods/adapter-ai-sdk@0.6.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **ai-sdk:** adapt to upstream changes for ai@7.0.164 ([#119](https://github.com/astropods/adapters/issues/119)) ([7c31198](https://github.com/astropods/adapters/commit/7c31198f94a25c09a74e9837ebe965fd98d7010f))
+* **ai-sdk:** adapt to upstream changes for ai@7.0.168 ([#129](https://github.com/astropods/adapters/issues/129)) ([caf9789](https://github.com/astropods/adapters/commit/caf978990ad313e179d6859035a84d847fb4f38d))
+* **ai-sdk:** adapt to upstream changes for ai@7.0.169 ([#130](https://github.com/astropods/adapters/issues/130)) ([cae2005](https://github.com/astropods/adapters/commit/cae200558c4f29a1129e09c21313fb9b083a1416))
+* **ai-sdk:** adapt to upstream changes for ai@7.0.171 ([#131](https://github.com/astropods/adapters/issues/131)) ([7916155](https://github.com/astropods/adapters/commit/7916155f095ed8e0e28466031266d117b5a5459b))
+* **ai-sdk:** adapt to upstream changes for ai@7.0.177 ([#134](https://github.com/astropods/adapters/issues/134)) ([77b06c4](https://github.com/astropods/adapters/commit/77b06c452dfdd4f9b087861c38fe683d33fa90ab))
+* **ai-sdk:** adapt to upstream changes for ai@7.0.180 ([#138](https://github.com/astropods/adapters/issues/138)) ([aa0905c](https://github.com/astropods/adapters/commit/aa0905cf3c3b0499ea56fe69d5ae3d32ba8d9017))
+* **ai-sdk:** adapt to upstream changes for ai@7.0.185 ([#140](https://github.com/astropods/adapters/issues/140)) ([0776aa8](https://github.com/astropods/adapters/commit/0776aa87f92a4234f72e9ebf73b934aa2f6f1e0b))
+
+
+
 ## [0.6.1](https://github.com/astropods/adapters/compare/@astropods/adapter-ai-sdk@0.6.0...@astropods/adapter-ai-sdk@0.6.1) (2026-11-04)
 
 **Note:** Version bump only for package @astropods/adapter-ai-sdk

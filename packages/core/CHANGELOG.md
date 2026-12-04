@@ -3,6 +3,20 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.16.0](https://github.com/astropods/adapters/compare/@astropods/adapter-core@0.15.1...@astropods/adapter-core@0.16.0) (2026-12-04)
+
+
+### Features
+
+* **core:** show images staged on the files volume to the model ([#133](https://github.com/astropods/adapters/issues/133)) ([32da07c](https://github.com/astropods/adapters/commit/32da07c274b1992870437a35e1ae01a5ab4ed25c))
+
+
+### Bug Fixes
+
+* **core:** send agent config and registration again when the messaging stream reconnects ([#132](https://github.com/astropods/adapters/issues/132)) ([bf3c670](https://github.com/astropods/adapters/commit/bf3c670a2fa4f4da59039a16b43dd221163963e1))
+
+
+
 ## [0.15.1](https://github.com/astropods/adapters/compare/@astropods/adapter-core@0.15.0...@astropods/adapter-core@0.15.1) (2026-11-04)
 
 

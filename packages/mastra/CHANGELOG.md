@@ -3,6 +3,15 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [0.10.2](https://github.com/astropods/adapters/compare/@astropods/adapter-mastra@0.10.1...@astropods/adapter-mastra@0.10.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **mastra:** trace channel turns under the person who asked ([9de7dbb](https://github.com/astropods/adapters/commit/9de7dbbfe4d571322bb9a89cc94810122880f3c2))
+
+
+
 ## [0.10.1](https://github.com/astropods/adapters/compare/@astropods/adapter-mastra@0.10.0...@astropods/adapter-mastra@0.10.1) (2026-11-04)
 
 
