@@ -150,9 +150,6 @@ export class MastraAdapter implements AgentAdapter {
     previous: Promise<void> | undefined,
     runs: Promise<unknown>[]
   ): Promise<void> {
-    // Backfill the langfuse trace user_id only (Unauthorized bucket, not Unattributed).
-    const traceUserId = options.userId || "anonymous";
-
     // When the message carried images, hand the model a single user message
     // whose content mixes the prompt text with image parts (bytes ride in each
     // image's data-URI `url`). Otherwise pass the plain prompt string so the
@@ -193,17 +190,7 @@ export class MastraAdapter implements AgentAdapter {
         resource,
       },
       requestContext,
-      tracingOptions: {
-        metadata: {
-          // Mastra exports metadata as mastra.metadata.<key>. The Astro
-          // collector reads the trace user from mastra.metadata.userId, then
-          // mastra.metadata.resourceId. In a channel the resource is the
-          // conversation, so without userId the trace is filed under it.
-          userId: traceUserId,
-          "langfuse.user.id": traceUserId,
-          "langfuse.session.id": options.conversationId,
-        },
-      },
+      tracingOptions: this.tracingOptions(options),
       // Forward the stop signal so a "stop generating" actually aborts the model
       // call — Mastra force-closes the stream and the LLM request is cancelled,
       // so telemetry records only the partial rather than the full completion.
@@ -296,6 +283,26 @@ export class MastraAdapter implements AgentAdapter {
     if (options.userName) entries.push(["userName", options.userName]);
     if (options.model) entries.push(["model", options.model]);
     return new RequestContext(entries);
+  }
+
+  /**
+   * Every call that runs part of a turn passes these: Mastra does not carry
+   * them from a paused run to its resumed spans.
+   */
+  private tracingOptions(options: StreamOptions) {
+    // Backfill the langfuse trace user_id only (Unauthorized bucket, not Unattributed).
+    const traceUserId = options.userId || "anonymous";
+    return {
+      metadata: {
+        // Mastra exports metadata as mastra.metadata.<key>. The Astro
+        // collector reads the trace user from mastra.metadata.userId, then
+        // mastra.metadata.resourceId. In a channel the resource is the
+        // conversation, so without userId the trace is filed under it.
+        userId: traceUserId,
+        "langfuse.user.id": traceUserId,
+        "langfuse.session.id": options.conversationId,
+      },
+    };
   }
 
   private async consumeSegment(
@@ -417,6 +424,7 @@ export class MastraAdapter implements AgentAdapter {
         toolCallId,
         abortSignal: options.signal,
         requestContext: this.requestContext(options),
+        tracingOptions: this.tracingOptions(options),
       });
     if (!options.render) return decline();
 
@@ -442,6 +450,7 @@ export class MastraAdapter implements AgentAdapter {
           toolCallId,
           abortSignal: options.signal,
           requestContext: this.requestContext(options),
+          tracingOptions: this.tracingOptions(options),
         })
       : decline();
   }
@@ -502,6 +511,7 @@ export class MastraAdapter implements AgentAdapter {
           toolCallId,
           abortSignal: options.signal,
           requestContext: this.requestContext(options),
+          tracingOptions: this.tracingOptions(options),
         });
       }
       default:
