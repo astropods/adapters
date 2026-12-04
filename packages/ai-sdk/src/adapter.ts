@@ -6,6 +6,7 @@ import type {
   StreamHooks,
   StreamOptions,
 } from "@astropods/adapter-core";
+import { withActorContext, ANONYMOUS_ACTOR_KEY } from "@astropods/adapter-core";
 
 import { attachmentNote } from "@astropods/adapter-core/files";
 import { ConversationHistory } from "./history";
@@ -74,6 +75,25 @@ export class AISDKAdapter<TOOLS extends ToolSet = ToolSet, CALL_OPTIONS = never>
         options.history.messages.map(({ role, content }) => ({ role, content }) as ModelMessage)
       );
     }
+    // Active for the whole turn, so a gateway call this agent makes
+    // attributes its cost to this actor instead of landing as an
+    // account-wide, unattributed total — see billed-vs-estimated-cost-spec.md,
+    // "Telling gateway traffic apart, and merging it". The AI Gateway
+    // client that actually reads this (createOpenAI({ fetch:
+    // withActorHeaders() }) in the scaffold template) picks it up through
+    // withActorHeaders.
+    return withActorContext({ actorKey: options.userId || ANONYMOUS_ACTOR_KEY }, () =>
+      this.runStream(prompt, hooks, options, conversationId, history)
+    );
+  }
+
+  private async runStream(
+    prompt: string,
+    hooks: StreamHooks,
+    options: StreamOptions,
+    conversationId: string,
+    history: ConversationHistory | undefined
+  ): Promise<void> {
     const images = options.images ?? [];
     const note = attachmentNote(options.attachments ?? [], images);
     const text = note ? (prompt ? `${prompt}\n\n${note}` : note) : prompt;
