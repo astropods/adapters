@@ -37,6 +37,7 @@ export function serve(
     supportsFiles: options?.supportsFiles,
     supportsHistory: options?.supportsHistory,
     models: options?.models,
+    stepLimitMessage: options?.stepLimitMessage,
   });
   serveAdapter(adapter, options);
 }

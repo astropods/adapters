@@ -1109,6 +1109,23 @@ describe("MastraAdapter", () => {
       expect(hooks.chunks.join("")).toBe(`Searching the issues.\n\n${STEP_LIMIT_MESSAGE}`);
     });
 
+    test("an agent's own stepLimitMessage replaces the default", async () => {
+      const hooks = createHooks();
+      const adapter = new MastraAdapter(searchingAgent(6, 5), { stepLimitMessage: "Out of steps." });
+      await adapter.stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe("Out of steps.");
+    });
+
+    test("stepLimitMessage false sends nothing, for an agent that ends runs on a tool call by design", async () => {
+      const hooks = createHooks();
+      const adapter = new MastraAdapter(searchingAgent(6, 5), { stepLimitMessage: false });
+      await adapter.stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks).toEqual([]);
+      expect(hooks.finishCount).toBe(1);
+    });
+
     test("a run that answers within its steps gets no note", async () => {
       const hooks = createHooks();
       await new MastraAdapter(searchingAgent(4, 5)).stream("find it", hooks, defaultOptions);

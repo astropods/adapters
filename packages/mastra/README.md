@@ -76,7 +76,9 @@ const agent = new Agent({
 
 `defaultOptions` applies to a run resumed after an approval or a form too.
 
-When a run still stops in the middle of calling tools, the adapter ends the reply with `STEP_LIMIT_MESSAGE`, so the user sees why there's no answer rather than nothing at all.
+When a run still stops in the middle of calling tools, the adapter ends the reply with `STEP_LIMIT_MESSAGE`, so the user sees why there's no answer rather than nothing at all. Pass your own text as `stepLimitMessage` to `serve()` or `new MastraAdapter()`.
+
+The adapter can't see the run's limit. It sends the message whenever the run ends on a tool call. An agent that does that on purpose, with a custom `stopWhen` such as `hasToolCall("submit_answer")` or with a client-side tool, should turn the message off with `stepLimitMessage: false`.
 
 ## Files
 

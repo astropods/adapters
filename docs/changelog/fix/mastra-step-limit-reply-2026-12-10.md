@@ -16,6 +16,8 @@ Text the model wrote before it ran out of steps stays, and the message follows i
 
 `STEP_LIMIT_MESSAGE` is exported from `@astropods/adapter-mastra`.
 
+The adapter can't see the run's limit, so `"tool-calls"` is a heuristic. An agent can end a run on a tool call on purpose, with a custom `stopWhen` such as `hasToolCall("submit_answer")` or with a client-side tool. The new `stepLimitMessage` option, on `serve()` and `MastraAdapter`, takes replacement text, or `false` to send nothing.
+
 ## Migration
 
 None required. To avoid the limit, set `defaultOptions: { maxSteps: N }` on the `Agent`. See "Steps per turn" in the package README.
