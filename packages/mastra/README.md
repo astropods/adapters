@@ -60,6 +60,24 @@ serve(agent, { models: MODELS });
 
 A resumed run, after a tool approval or a form, gets the same request context.
 
+## Steps per turn
+
+Mastra stops a run after 5 model steps unless the agent sets `maxSteps`. Each tool call takes a step, and the model needs one more to read the last result and answer. An agent that searches, reads, or confirms a write before it replies can use all 5 steps on tools. Give it room:
+
+```ts
+const agent = new Agent({
+  id: "triage",
+  name: "Triage",
+  model,
+  tools,
+  defaultOptions: { maxSteps: 15 },
+});
+```
+
+`defaultOptions` applies to a run resumed after an approval or a form too.
+
+When a run still stops in the middle of calling tools, the adapter ends the reply with `STEP_LIMIT_MESSAGE`, so the user sees why there's no answer rather than nothing at all.
+
 ## Files
 
 The adapter appends each attached file's name and path to the turn's text. `fileTools()` gives the model tools that open those paths. They work on files of any size without loading a file into the prompt:

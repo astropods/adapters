@@ -35,7 +35,7 @@ mock.module("@astropods/adapter-core", () => ({
   },
 }));
 
-import { MastraAdapter } from "./adapter";
+import { MastraAdapter, STEP_LIMIT_MESSAGE } from "./adapter";
 
 // --- Helpers ---
 
@@ -1043,6 +1043,78 @@ describe("MastraAdapter", () => {
       };
       expect(callOpts?.tracingOptions?.metadata?.userId).toBe("user_01ABC");
       expect(callOpts?.memory?.resource).toBe("C1-1.1");
+    });
+  });
+
+  describe("step limit", () => {
+    const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+    const search = createTool({
+      id: "search",
+      description: "search",
+      inputSchema: z.object({}),
+      execute: async () => ({ rows: [] }),
+    });
+
+    // Calls the search tool on each of its first `toolSteps` calls, then
+    // answers. `preamble` is text the model writes before its first call.
+    function searchingAgent(toolSteps: number, maxSteps: number, preamble?: string) {
+      let calls = 0;
+      const model = new MastraLanguageModelV2Mock({
+        provider: "test",
+        modelId: "test-model",
+        doStream: async () => {
+          calls++;
+          if (calls > toolSteps) return { stream: streamFromParts(textParts(["Found it."])) };
+          const id = `tc-${calls}`;
+          const parts: LanguageModelV2StreamPart[] = [
+            ...(calls === 1 && preamble
+              ? [
+                  { type: "text-start" as const, id: "pre" },
+                  { type: "text-delta" as const, id: "pre", delta: preamble },
+                  { type: "text-end" as const, id: "pre" },
+                ]
+              : []),
+            { type: "tool-input-start", id, toolName: "search" },
+            { type: "tool-input-delta", id, delta: "{}" },
+            { type: "tool-input-end", id },
+            { type: "tool-call", toolCallId: id, toolName: "search", input: "{}" },
+            { type: "finish", finishReason: "tool-calls", usage },
+          ];
+          return { stream: streamFromParts(parts) };
+        },
+      });
+      return new Agent({
+        id: "searcher",
+        name: "Searcher",
+        model,
+        instructions: "test",
+        tools: { search },
+        defaultOptions: { maxSteps },
+      });
+    }
+
+    test("a run cut off mid-tool-call says so instead of ending with no reply", async () => {
+      const hooks = createHooks();
+      await new MastraAdapter(searchingAgent(6, 5)).stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe(STEP_LIMIT_MESSAGE);
+      expect(hooks.finishCount).toBe(1);
+      expect(hooks.errors).toEqual([]);
+    });
+
+    test("text written before the limit keeps its place, and the note follows it", async () => {
+      const hooks = createHooks();
+      await new MastraAdapter(searchingAgent(6, 5, "Searching the issues.")).stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe(`Searching the issues.\n\n${STEP_LIMIT_MESSAGE}`);
+    });
+
+    test("a run that answers within its steps gets no note", async () => {
+      const hooks = createHooks();
+      await new MastraAdapter(searchingAgent(4, 5)).stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe("Found it.");
+      expect(hooks.finishCount).toBe(1);
     });
   });
 

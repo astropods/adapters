@@ -79,6 +79,14 @@ function argsSummary(args: unknown): string {
 
 const PREVIOUS_TURN_WAIT_MS = 10_000;
 
+/**
+ * Sent when a run stops at its step limit (Mastra's `maxSteps`, 5 unless the
+ * agent sets one) while the model was still calling tools. The model never got
+ * a step to answer, so without this the turn ends with no reply at all.
+ */
+export const STEP_LIMIT_MESSAGE =
+  "I ran out of steps before I could answer. Ask again, or narrow the question.";
+
 const PRIVATE_EVENT_KINDS = new Set<string | undefined>([undefined, "", "EVENT_KIND_UNSPECIFIED", "EVENT_KIND_DM"]);
 
 function settleWithin(promise: Promise<void>, ms: number): Promise<void> {
@@ -379,6 +387,11 @@ export class MastraAdapter implements AgentAdapter {
           break;
 
         case "finish":
+          // A run that ends on a tool call was cut off: the model never saw
+          // that tool's result. Mastra ends a finished answer with "stop".
+          if (chunk.payload?.stepResult?.reason === "tool-calls") {
+            hooks.onChunk(boundary.lastTextChar ? `\n\n${STEP_LIMIT_MESSAGE}` : STEP_LIMIT_MESSAGE);
+          }
           hooks.onFinish();
           break;
 
