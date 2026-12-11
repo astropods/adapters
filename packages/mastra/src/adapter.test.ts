@@ -1109,6 +1109,13 @@ describe("MastraAdapter", () => {
       expect(hooks.chunks.join("")).toBe(`Searching the issues.\n\n${STEP_LIMIT_MESSAGE}`);
     });
 
+    test("text that ends in a newline gets one more, not two", async () => {
+      const hooks = createHooks();
+      await new MastraAdapter(searchingAgent(6, 5, "Searching the issues.\n")).stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe(`Searching the issues.\n\n${STEP_LIMIT_MESSAGE}`);
+    });
+
     test("an agent's own stepLimitMessage replaces the default", async () => {
       const hooks = createHooks();
       const adapter = new MastraAdapter(searchingAgent(6, 5), { stepLimitMessage: "Out of steps." });
@@ -1556,6 +1563,25 @@ describe("MastraAdapter", () => {
       expect(approve).toHaveBeenCalledTimes(1);
       expect(approve.mock.calls[0][0]).toMatchObject({ runId: "run-1", toolCallId: "tc-1" });
       expect(decline).not.toHaveBeenCalled();
+      expect(hooks.chunks).toEqual(["deleted"]);
+      expect(hooks.finishCount).toBe(1);
+    });
+
+    test("a pause is not a step-limit cut-off, even when a tool-calls finish follows it", async () => {
+      // Mastra can end the paused segment with finish/tool-calls. The adapter
+      // ignores every chunk after a pause, so the note never goes out.
+      const { agent } = agentWithApproval(payload, textThenFinish("deleted"));
+      (agent as any).stream = mock(async () =>
+        segment("run-1", [
+          { type: "tool-call-approval", payload },
+          { type: "finish", payload: { stepResult: { reason: "tool-calls" } } },
+        ])
+      );
+      const hooks = createHooks();
+      const render = mock(async () => ({ id: "r", action: "RENDERABLE_ACTION_SUBMIT" }));
+
+      await new MastraAdapter(agent).stream("delete abc", hooks, { ...defaultOptions, render });
+
       expect(hooks.chunks).toEqual(["deleted"]);
       expect(hooks.finishCount).toBe(1);
     });

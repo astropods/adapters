@@ -402,7 +402,10 @@ export class MastraAdapter implements AgentAdapter {
           // client-side tool ends a run the same way on purpose, and such an
           // agent sets stepLimitMessage to false.
           if (this.stepLimitMessage && chunk.payload?.stepResult?.reason === "tool-calls") {
-            hooks.onChunk(boundary.lastTextChar ? `\n\n${this.stepLimitMessage}` : this.stepLimitMessage);
+            // A blank line between the model's text and the note, adding only
+            // the newlines the text doesn't already end with.
+            const gap = !boundary.lastTextChar ? "" : boundary.lastTextChar === "\n" ? "\n" : "\n\n";
+            hooks.onChunk(`${gap}${this.stepLimitMessage}`);
           }
           hooks.onFinish();
           break;

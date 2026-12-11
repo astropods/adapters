@@ -12,7 +12,7 @@ The adapter reads the reason on Mastra's final `finish` chunk. `"stop"` means th
 
 > I ran out of steps before I could answer. Ask again, or narrow the question.
 
-Text the model wrote before it ran out of steps stays, and the message follows it after a blank line. A paused run (a tool approval or a form) doesn't reach `finish` until it resumes, so a pause is never reported as a cut-off.
+Text the model wrote before it ran out of steps stays, and the message follows it after a blank line. The adapter ignores every chunk after a pause (a tool approval or a form), so a paused run never gets the message. It's checked again when the run resumes.
 
 `STEP_LIMIT_MESSAGE` is exported from `@astropods/adapter-mastra`.
 
