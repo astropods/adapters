@@ -79,6 +79,15 @@ function argsSummary(args: unknown): string {
 
 const PREVIOUS_TURN_WAIT_MS = 10_000;
 
+/**
+ * The default `stepLimitMessage`: sent when a run ends on a tool call, which
+ * usually means it hit its step limit (Mastra's `maxSteps`, 5 unless the agent
+ * sets one) before the model got a step to answer. Without it the turn ends
+ * with no reply at all.
+ */
+export const STEP_LIMIT_MESSAGE =
+  "I ran out of steps before I could answer. Ask again, or narrow the question.";
+
 const PRIVATE_EVENT_KINDS = new Set<string | undefined>([undefined, "", "EVENT_KIND_UNSPECIFIED", "EVENT_KIND_DM"]);
 
 function settleWithin(promise: Promise<void>, ms: number): Promise<void> {
@@ -95,6 +104,12 @@ export interface MastraAdapterOptions {
   supportsHistory?: boolean;
   /** Models a chat user can pick from, the first being the default. Read the pick from `requestContext.get("model")`. */
   models?: string[];
+  /**
+   * Sent when a run ends on a tool call. Defaults to `STEP_LIMIT_MESSAGE`.
+   * Set `false` for an agent that ends runs on a tool call by design, through
+   * a custom `stopWhen` or a client-side tool, so it isn't told it ran out.
+   */
+  stepLimitMessage?: string | false;
 }
 
 /**
@@ -110,6 +125,7 @@ export class MastraAdapter implements AgentAdapter {
   private readonly supportsFiles: boolean;
   private readonly supportsHistory: boolean;
   private readonly models: string[] | undefined;
+  private readonly stepLimitMessage: string | false;
   // A stopped run outlives stream(): its tool keeps running, then Mastra saves to memory.
   private readonly inFlight = new Map<string, Promise<void>>();
   // Titles of threads deleted by a reset that failed before it recreated them.
@@ -120,6 +136,7 @@ export class MastraAdapter implements AgentAdapter {
     this.supportsFiles = options.supportsFiles ?? false;
     this.supportsHistory = options.supportsHistory ?? true;
     this.models = options.models;
+    this.stepLimitMessage = options.stepLimitMessage ?? STEP_LIMIT_MESSAGE;
   }
 
   async stream(
@@ -379,6 +396,17 @@ export class MastraAdapter implements AgentAdapter {
           break;
 
         case "finish":
+          // Mastra ends an answered run with "stop". "tool-calls" means the
+          // model never read its last tool's result, which by default is the
+          // step limit cutting it off. It's a heuristic: a custom stopWhen or a
+          // client-side tool ends a run the same way on purpose, and such an
+          // agent sets stepLimitMessage to false.
+          if (this.stepLimitMessage && chunk.payload?.stepResult?.reason === "tool-calls") {
+            // A blank line between the model's text and the note, adding only
+            // the newlines the text doesn't already end with.
+            const gap = !boundary.lastTextChar ? "" : boundary.lastTextChar === "\n" ? "\n" : "\n\n";
+            hooks.onChunk(`${gap}${this.stepLimitMessage}`);
+          }
           hooks.onFinish();
           break;
 

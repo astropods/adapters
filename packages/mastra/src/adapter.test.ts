@@ -35,7 +35,7 @@ mock.module("@astropods/adapter-core", () => ({
   },
 }));
 
-import { MastraAdapter } from "./adapter";
+import { MastraAdapter, STEP_LIMIT_MESSAGE } from "./adapter";
 
 // --- Helpers ---
 
@@ -1046,6 +1046,102 @@ describe("MastraAdapter", () => {
     });
   });
 
+  describe("step limit", () => {
+    const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+    const search = createTool({
+      id: "search",
+      description: "search",
+      inputSchema: z.object({}),
+      execute: async () => ({ rows: [] }),
+    });
+
+    // Calls the search tool on each of its first `toolSteps` calls, then
+    // answers. `preamble` is text the model writes before its first call.
+    function searchingAgent(toolSteps: number, maxSteps: number, preamble?: string) {
+      let calls = 0;
+      const model = new MastraLanguageModelV2Mock({
+        provider: "test",
+        modelId: "test-model",
+        doStream: async () => {
+          calls++;
+          if (calls > toolSteps) return { stream: streamFromParts(textParts(["Found it."])) };
+          const id = `tc-${calls}`;
+          const parts: LanguageModelV2StreamPart[] = [
+            ...(calls === 1 && preamble
+              ? [
+                  { type: "text-start" as const, id: "pre" },
+                  { type: "text-delta" as const, id: "pre", delta: preamble },
+                  { type: "text-end" as const, id: "pre" },
+                ]
+              : []),
+            { type: "tool-input-start", id, toolName: "search" },
+            { type: "tool-input-delta", id, delta: "{}" },
+            { type: "tool-input-end", id },
+            { type: "tool-call", toolCallId: id, toolName: "search", input: "{}" },
+            { type: "finish", finishReason: "tool-calls", usage },
+          ];
+          return { stream: streamFromParts(parts) };
+        },
+      });
+      return new Agent({
+        id: "searcher",
+        name: "Searcher",
+        model,
+        instructions: "test",
+        tools: { search },
+        defaultOptions: { maxSteps },
+      });
+    }
+
+    test("a run cut off mid-tool-call says so instead of ending with no reply", async () => {
+      const hooks = createHooks();
+      await new MastraAdapter(searchingAgent(6, 5)).stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe(STEP_LIMIT_MESSAGE);
+      expect(hooks.finishCount).toBe(1);
+      expect(hooks.errors).toEqual([]);
+    });
+
+    test("text written before the limit keeps its place, and the note follows it", async () => {
+      const hooks = createHooks();
+      await new MastraAdapter(searchingAgent(6, 5, "Searching the issues.")).stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe(`Searching the issues.\n\n${STEP_LIMIT_MESSAGE}`);
+    });
+
+    test("text that ends in a newline gets one more, not two", async () => {
+      const hooks = createHooks();
+      await new MastraAdapter(searchingAgent(6, 5, "Searching the issues.\n")).stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe(`Searching the issues.\n\n${STEP_LIMIT_MESSAGE}`);
+    });
+
+    test("an agent's own stepLimitMessage replaces the default", async () => {
+      const hooks = createHooks();
+      const adapter = new MastraAdapter(searchingAgent(6, 5), { stepLimitMessage: "Out of steps." });
+      await adapter.stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe("Out of steps.");
+    });
+
+    test("stepLimitMessage false sends nothing, for an agent that ends runs on a tool call by design", async () => {
+      const hooks = createHooks();
+      const adapter = new MastraAdapter(searchingAgent(6, 5), { stepLimitMessage: false });
+      await adapter.stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks).toEqual([]);
+      expect(hooks.finishCount).toBe(1);
+    });
+
+    test("a run that answers within its steps gets no note", async () => {
+      const hooks = createHooks();
+      await new MastraAdapter(searchingAgent(4, 5)).stream("find it", hooks, defaultOptions);
+
+      expect(hooks.chunks.join("")).toBe("Found it.");
+      expect(hooks.finishCount).toBe(1);
+    });
+  });
+
   describe("streamAudio", () => {
     test("errors when agent has no voice provider", async () => {
       const agent = new Agent({
@@ -1467,6 +1563,25 @@ describe("MastraAdapter", () => {
       expect(approve).toHaveBeenCalledTimes(1);
       expect(approve.mock.calls[0][0]).toMatchObject({ runId: "run-1", toolCallId: "tc-1" });
       expect(decline).not.toHaveBeenCalled();
+      expect(hooks.chunks).toEqual(["deleted"]);
+      expect(hooks.finishCount).toBe(1);
+    });
+
+    test("a pause is not a step-limit cut-off, even when a tool-calls finish follows it", async () => {
+      // Mastra can end the paused segment with finish/tool-calls. The adapter
+      // ignores every chunk after a pause, so the note never goes out.
+      const { agent } = agentWithApproval(payload, textThenFinish("deleted"));
+      (agent as any).stream = mock(async () =>
+        segment("run-1", [
+          { type: "tool-call-approval", payload },
+          { type: "finish", payload: { stepResult: { reason: "tool-calls" } } },
+        ])
+      );
+      const hooks = createHooks();
+      const render = mock(async () => ({ id: "r", action: "RENDERABLE_ACTION_SUBMIT" }));
+
+      await new MastraAdapter(agent).stream("delete abc", hooks, { ...defaultOptions, render });
+
       expect(hooks.chunks).toEqual(["deleted"]);
       expect(hooks.finishCount).toBe(1);
     });
