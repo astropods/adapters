@@ -14,28 +14,57 @@ npm install @astropods/adapter-core
 
 If you're using a supported framework, use the pre-built adapter package instead (e.g. `@astropods/adapter-mastra`). Use this package directly to connect a custom or unsupported framework.
 
-Implement the `AgentAdapter` interface, then call `serve()`:
+Implement the `AgentAdapter` interface, then call `serve()`. Replace the stand-in agent with your framework's:
 
 ```ts
 import { serve } from "@astropods/adapter-core";
 import type { AgentAdapter } from "@astropods/adapter-core";
 
-const adapter: AgentAdapter = {
-  name: "My Agent",
-  async stream(prompt, hooks, options) {
-    try {
-      hooks.onChunk("Hello!");
+// The shape most frameworks share: instructions, and a run that streams
+// text and stops when its signal aborts. Map your framework's agent onto it.
+export interface FrameworkAgent {
+  instructions: string;
+  stream(input: {
+    prompt: string;
+    threadId: string;
+    signal?: AbortSignal;
+  }): AsyncIterable<string>;
+}
+
+export function createAdapter(agent: FrameworkAgent): AgentAdapter {
+  return {
+    name: "My Agent",
+    async stream(prompt, hooks, { conversationId, signal }) {
+      hooks.onStatusUpdate({ status: "THINKING" });
+      try {
+        const chunks = agent.stream({ prompt, threadId: conversationId, signal });
+        for await (const text of chunks) {
+          hooks.onChunk(text);
+        }
+      } catch (err) {
+        // A stop aborts the signal and the run throws. The sidecar ends a
+        // stopped turn itself, so the bridge ignores this onError.
+        hooks.onError(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      // Each turn ends with exactly one onFinish or one onError.
       hooks.onFinish();
-    } catch (err) {
-      hooks.onError(err as Error);
-    }
-  },
-  getConfig() {
-    return { systemPrompt: "You are a helpful assistant.", tools: [] };
+    },
+    getConfig() {
+      return { systemPrompt: agent.instructions, tools: [] };
+    },
+  };
+}
+
+// A stand-in for your framework's agent.
+const agent: FrameworkAgent = {
+  instructions: "You are a helpful assistant.",
+  async *stream({ prompt }) {
+    yield `You said: ${prompt}`;
   },
 };
 
-serve(adapter);
+serve(createAdapter(agent));
 ```
 
 `serve()` blocks until `SIGINT` or `SIGTERM`. Under `ast dev`, `GRPC_SERVER_ADDR` is injected automatically.
