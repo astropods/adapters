@@ -87,22 +87,35 @@ const STEP_LIMIT_NOTE =
   "I ran out of steps before I could finish. Ask again, or narrow the question.";
 
 /**
- * The last character of text each run has streamed. A run resumed after a
- * confirmation is a new stream with a new transform, but the same runId, so
- * the note still knows whether text came before the pause. Entries aren"t
- * removed at finish: Mastra builds one transform per fullStream reader, and a
- * run can have more than one. The map keeps the MAX_TRACKED_RUNS most recent.
+ * What the note needs from each run: the last character of text it streamed,
+ * how many of its streams are open, and whether it has finished. A run resumed
+ * after a confirmation is a new stream with a new transform but the same runId,
+ * so the note still knows whether text came before the pause.
+ *
+ * Mastra builds one transform per fullStream reader, and a run has more than
+ * one, so a run"s entry goes when its last stream closes after its finish. A
+ * paused stream closes without a finish, so the entry stays for the resume.
+ * MAX_TRACKED_RUNS bounds the runs that pause and are never resumed.
  */
-const lastCharByRun = new Map<string, string>();
+interface TrackedRun {
+  lastChar: string;
+  open: number;
+  finished: boolean;
+}
+const runs = new Map<string, TrackedRun>();
 const MAX_TRACKED_RUNS = 1000;
 
-function rememberLastChar(runId: string, char: string) {
-  lastCharByRun.delete(runId);
-  lastCharByRun.set(runId, char);
-  if (lastCharByRun.size > MAX_TRACKED_RUNS) {
-    const oldest = lastCharByRun.keys().next().value;
-    if (oldest !== undefined) lastCharByRun.delete(oldest);
+function track(runId: string): TrackedRun {
+  let run = runs.get(runId);
+  if (!run) {
+    run = { lastChar: "", open: 0, finished: false };
+    runs.set(runId, run);
+    if (runs.size > MAX_TRACKED_RUNS) {
+      const oldest = runs.keys().next().value;
+      if (oldest !== undefined) runs.delete(oldest);
+    }
   }
+  return run;
 }
 
 /**
@@ -113,15 +126,21 @@ function rememberLastChar(runId: string, char: string) {
  * untouched.
  */
 function stepLimitNote() {
+  let runId: string | undefined;
   return new TransformStream<ChunkType, ChunkType>({
     transform(chunk, controller) {
+      if (runId === undefined) {
+        runId = chunk.runId;
+        track(runId).open++;
+      }
+      const run = track(chunk.runId);
       if (chunk.type === "text-delta" && chunk.payload.text) {
-        rememberLastChar(chunk.runId, chunk.payload.text.at(-1) ?? "");
+        run.lastChar = chunk.payload.text.at(-1) ?? run.lastChar;
       }
       if (chunk.type === "finish") {
-        const lastChar = lastCharByRun.get(chunk.runId) ?? "";
+        run.finished = true;
         if (chunk.payload.stopCause === "max_steps") {
-          const gap = !lastChar ? "" : lastChar === "\n" ? "\n" : "\n\n";
+          const gap = !run.lastChar ? "" : run.lastChar === "\n" ? "\n" : "\n\n";
           controller.enqueue({
             type: "text-delta",
             runId: chunk.runId,
@@ -131,6 +150,13 @@ function stepLimitNote() {
         }
       }
       controller.enqueue(chunk);
+    },
+    flush() {
+      if (runId === undefined) return;
+      const run = runs.get(runId);
+      if (!run) return;
+      run.open--;
+      if (run.open <= 0 && run.finished) runs.delete(runId);
     },
   });
 }
