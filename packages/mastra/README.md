@@ -75,41 +75,7 @@ const agent = new Agent({
 });
 ```
 
-`defaultOptions` applies to a run resumed after an approval or a form too.
-
-A run that still hits the limit ends on a tool call, and the user sees only what the model wrote before, often nothing. The adapter sends only what the model writes, so fix this in the agent. [Mastra's recipe](https://mastra.ai/docs/agents/processors#ensure-a-final-response-with-maxsteps) is an input processor that tells the model on its last step to stop calling tools and answer. Make the reminder transient, or memory keeps it and the next turn sees it:
-
-```ts
-import type { Processor } from "@mastra/core/processors";
-
-const MAX_STEPS = 15;
-
-const finalStepReminder = {
-  id: "final-step-reminder",
-  async processInputStep({ stepNumber, sendSignal }) {
-    if (stepNumber !== MAX_STEPS - 1) return;
-    await sendSignal?.({
-      type: "reactive",
-      transient: true,
-      contents:
-        "This is the final step. Do not call any more tools. Summarize what you have found and give the user a complete final answer now.",
-      attributes: { reason: "max-steps-reached" },
-    });
-  },
-} satisfies Processor;
-
-const agent = new Agent({
-  id: "triage",
-  name: "Triage",
-  instructions: "You triage issues.",
-  model,
-  tools,
-  inputProcessors: [finalStepReminder],
-  defaultOptions: { maxSteps: MAX_STEPS },
-});
-```
-
-Step numbers carry on across a resume, so the reminder still lands on the last step.
+A run that still hits the limit ends on a tool call, and the user sees only what the model wrote before, often nothing. The adapter sends only what the model writes, so handle this in the agent, for example with Mastra's [final-step reminder](https://mastra.ai/docs/agents/processors#ensure-a-final-response-with-maxsteps). Make the reminder `transient`, or memory keeps it and later turns see it.
 
 ## Files
 
