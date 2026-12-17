@@ -62,7 +62,7 @@ A resumed run, after a tool approval or a form, gets the same request context.
 
 ## Steps per turn
 
-Mastra stops a run after 5 model steps unless the agent sets `maxSteps`. Each tool call takes a step, and the model needs one more to read the last result and answer. An agent that searches, reads, or confirms a write before it replies can use all 5 steps on tools. Give it room:
+Mastra stops a run after 5 model steps unless the agent sets `maxSteps`. A step that calls tools needs another step to read the results and answer, so an agent that searches before it replies can run out. Give it room:
 
 ```ts
 const agent = new Agent({
@@ -76,9 +76,43 @@ const agent = new Agent({
 
 `defaultOptions` applies to a run resumed after an approval or a form too.
 
-When a run still stops in the middle of calling tools, the adapter ends the reply with `STEP_LIMIT_MESSAGE`, so the user sees why there's no answer rather than nothing at all. Pass your own text as `stepLimitMessage` to `serve()` or `new MastraAdapter()`.
+When a run still ends on a tool call, the model never answered. The adapter then ends the reply with `STEP_LIMIT_MESSAGE`. Pass your own text as `stepLimitMessage` to `serve()` or `new MastraAdapter()`, or `false` to send nothing. Turn it off for an agent that ends runs on a tool call on purpose, with a custom `stopWhen` or a client-side tool.
 
-The adapter can't see the run's limit. It sends the message whenever the run ends on a tool call. An agent that does that on purpose, with a custom `stopWhen` such as `hasToolCall("submit_answer")` or with a client-side tool, should turn the message off with `stepLimitMessage: false`.
+### Handling it in the agent
+
+An output processor can write the note instead. It replaces the last step's `step-finish` chunk with text when that step called a tool:
+
+```ts
+import type { ProcessOutputStreamArgs } from "@mastra/core/processors";
+
+const MAX_STEPS = 15;
+const NOTE = "I ran out of steps before I could answer. Ask again, or narrow the question.";
+
+const stepLimitNote = {
+  id: "step-limit-note",
+  async processOutputStream({ part, state }: ProcessOutputStreamArgs) {
+    if (part.type !== "step-finish") return part;
+    state.steps = ((state.steps as number | undefined) ?? 0) + 1;
+    if (state.steps === MAX_STEPS && part.payload.stepResult.reason === "tool-calls") {
+      return { type: "text-delta" as const, runId: part.runId, from: part.from, payload: { id: "step-limit-note", text: `\n\n${NOTE}` } };
+    }
+    return part;
+  },
+};
+
+const agent = new Agent({
+  id: "triage",
+  name: "Triage",
+  model,
+  tools,
+  outputProcessors: [stepLimitNote],
+  defaultOptions: { maxSteps: MAX_STEPS },
+});
+
+serve(agent, { stepLimitMessage: false });
+```
+
+Pass `stepLimitMessage: false` so the reply doesn't carry both notes.
 
 ## Files
 
