@@ -5,7 +5,7 @@ import { MastraAdapter } from "./adapter";
 import type { MastraAdapterOptions } from "./adapter";
 import { setupObservability } from "./observability";
 
-export { MastraAdapter, STEP_LIMIT_MESSAGE } from "./adapter";
+export { MastraAdapter } from "./adapter";
 export { fileTools } from "./file-tools";
 export type { MastraAdapterOptions } from "./adapter";
 
@@ -37,7 +37,6 @@ export function serve(
     supportsFiles: options?.supportsFiles,
     supportsHistory: options?.supportsHistory,
     models: options?.models,
-    stepLimitMessage: options?.stepLimitMessage,
   });
   serveAdapter(adapter, options);
 }

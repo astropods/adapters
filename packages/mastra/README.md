@@ -76,43 +76,43 @@ const agent = new Agent({
 
 `defaultOptions` applies to a run resumed after an approval or a form too.
 
-When a run still ends on a tool call, the model never answered. The adapter then ends the reply with `STEP_LIMIT_MESSAGE`. Pass your own text as `stepLimitMessage` to `serve()` or `new MastraAdapter()`, or `false` to send nothing. Turn it off for an agent that ends runs on a tool call on purpose, with a custom `stopWhen` or a client-side tool.
-
-### Handling it in the agent
-
-An output processor can write the note instead. It replaces the last step's `step-finish` chunk with text when that step called a tool:
+A run that still hits the limit ends on a tool call with no text, and the user gets no reply. The adapter sends only what the model writes. To tell the user, add a stream transform. Mastra 1.87 and later mark the final `finish` chunk with `stopCause: "max_steps"`:
 
 ```ts
-import type { ProcessOutputStreamArgs } from "@mastra/core/processors";
+import { TransformStream } from "node:stream/web";
+import type { ChunkType } from "@mastra/core/stream";
 
-const MAX_STEPS = 15;
-const NOTE = "I ran out of steps before I could answer. Ask again, or narrow the question.";
+const STEP_LIMIT_NOTE = "I ran out of steps before I could answer. Ask again, or narrow the question.";
 
-const stepLimitNote = {
-  id: "step-limit-note",
-  async processOutputStream({ part, state }: ProcessOutputStreamArgs) {
-    if (part.type !== "step-finish") return part;
-    state.steps = ((state.steps as number | undefined) ?? 0) + 1;
-    if (state.steps === MAX_STEPS && part.payload.stepResult.reason === "tool-calls") {
-      return { type: "text-delta" as const, runId: part.runId, from: part.from, payload: { id: "step-limit-note", text: `\n\n${NOTE}` } };
-    }
-    return part;
-  },
-};
+export function stepLimitNote() {
+  let lastChar = "";
+  return new TransformStream<ChunkType, ChunkType>({
+    transform(chunk, controller) {
+      if (chunk.type === "text-delta") lastChar = chunk.payload.text.at(-1) ?? lastChar;
+      if (chunk.type === "finish" && chunk.payload.stopCause === "max_steps") {
+        const gap = !lastChar ? "" : lastChar === "\n" ? "\n" : "\n\n";
+        controller.enqueue({
+          type: "text-delta",
+          runId: chunk.runId,
+          from: chunk.from,
+          payload: { id: "step-limit-note", text: `${gap}${STEP_LIMIT_NOTE}` },
+        });
+      }
+      controller.enqueue(chunk);
+    },
+  });
+}
 
 const agent = new Agent({
   id: "triage",
   name: "Triage",
   model,
   tools,
-  outputProcessors: [stepLimitNote],
-  defaultOptions: { maxSteps: MAX_STEPS },
+  defaultOptions: { maxSteps: 15, experimentalTransform: stepLimitNote },
 });
-
-serve(agent, { stepLimitMessage: false });
 ```
 
-Pass `stepLimitMessage: false` so the reply doesn't carry both notes.
+The transform runs on the stream the adapter reads, so Mastra's step and usage records stay complete. Don't do this in an output processor: replacing the last `step-finish` chunk drops that step from Mastra's records.
 
 ## Files
 
