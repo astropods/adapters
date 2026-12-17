@@ -68,109 +68,14 @@ Mastra stops a run after 5 model steps unless the agent sets `maxSteps`. A step 
 const agent = new Agent({
   id: "triage",
   name: "Triage",
+  instructions: "You triage issues.",
   model,
   tools,
   defaultOptions: { maxSteps: 15 },
 });
 ```
 
-`defaultOptions` applies to a run resumed after an approval or a form too.
-
-A run that still hits the limit ends on a tool call, so the model never finishes: the user sees only what it wrote before, often nothing. The adapter sends only what the model writes. To tell the user, add a stream transform. Mastra 1.87 and later mark the final `finish` chunk with `stopCause: "max_steps"`:
-
-```ts
-import { TransformStream } from "node:stream/web";
-import type { ChunkType } from "@mastra/core/stream";
-
-/** Sent when a run hits maxSteps before the model finishes. */
-const STEP_LIMIT_NOTE =
-  "I ran out of steps before I could finish. Ask again, or narrow the question.";
-
-/**
- * What the note needs from each run: the last character of text it streamed,
- * how many of its streams are open, and whether it has finished. A run resumed
- * after a confirmation is a new stream with a new transform but the same runId,
- * so the note still knows whether text came before the pause.
- *
- * Mastra builds one transform per fullStream reader, and a run has more than
- * one, so a run"s entry goes when its last stream closes after its finish. A
- * paused stream closes without a finish, so the entry stays for the resume.
- * MAX_TRACKED_RUNS bounds the runs that pause and are never resumed.
- */
-interface TrackedRun {
-  lastChar: string;
-  open: number;
-  finished: boolean;
-}
-const runs = new Map<string, TrackedRun>();
-const MAX_TRACKED_RUNS = 1000;
-
-function track(runId: string): TrackedRun {
-  let run = runs.get(runId);
-  if (!run) {
-    run = { lastChar: "", open: 0, finished: false };
-    runs.set(runId, run);
-    if (runs.size > MAX_TRACKED_RUNS) {
-      const oldest = runs.keys().next().value;
-      if (oldest !== undefined) runs.delete(oldest);
-    }
-  }
-  return run;
-}
-
-/**
- * Adds STEP_LIMIT_NOTE to the reply when Mastra stops a run at maxSteps
- * (stopCause "max_steps"). Without it the run ends on a tool call, and Slack
- * gets no reply, or only what the model wrote before. It runs on the stream
- * the adapter reads, so Mastra"s own step, usage and memory records are
- * untouched.
- */
-function stepLimitNote() {
-  let runId: string | undefined;
-  return new TransformStream<ChunkType, ChunkType>({
-    transform(chunk, controller) {
-      if (runId === undefined) {
-        runId = chunk.runId;
-        track(runId).open++;
-      }
-      const run = track(chunk.runId);
-      if (chunk.type === "text-delta" && chunk.payload.text) {
-        run.lastChar = chunk.payload.text.at(-1) ?? run.lastChar;
-      }
-      if (chunk.type === "finish") {
-        run.finished = true;
-        if (chunk.payload.stopCause === "max_steps") {
-          const gap = !run.lastChar ? "" : run.lastChar === "\n" ? "\n" : "\n\n";
-          controller.enqueue({
-            type: "text-delta",
-            runId: chunk.runId,
-            from: chunk.from,
-            payload: { id: "step-limit-note", text: `${gap}${STEP_LIMIT_NOTE}` },
-          });
-        }
-      }
-      controller.enqueue(chunk);
-    },
-    flush() {
-      if (runId === undefined) return;
-      const run = runs.get(runId);
-      if (!run) return;
-      run.open--;
-      if (run.open <= 0 && run.finished) runs.delete(runId);
-    },
-  });
-}
-
-const agent = new Agent({
-  id: "triage",
-  name: "Triage",
-  model,
-  tools,
-  defaultOptions: { maxSteps: 15, experimentalTransform: stepLimitNote },
-});
-```
-
-The transform runs on the stream the adapter reads, so Mastra's step and usage records stay complete. Don't do this in an output processor: replacing the last `step-finish` chunk drops that step from Mastra's records.
+A run that still hits the limit ends on a tool call, and the user sees only what the model wrote before, often nothing. The adapter sends only what the model writes, so handle this in the agent, for example with Mastra's [final-step reminder](https://mastra.ai/docs/agents/processors#ensure-a-final-response-with-maxsteps). Make the reminder `transient`, or memory keeps it and later turns see it.
 
 ## Files
 
