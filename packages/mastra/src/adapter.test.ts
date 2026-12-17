@@ -3,6 +3,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Agent } from "@mastra/core/agent";
 import { createTool } from "@mastra/core/tools";
 import { MockMemory } from "@mastra/core/memory";
+import { Mastra } from "@mastra/core/mastra";
+import { InMemoryStore } from "@mastra/core/storage";
+import { Observability } from "@mastra/observability";
 import { z } from "zod";
 import {
   MastraLanguageModelV2Mock,
@@ -1443,7 +1446,7 @@ describe("MastraAdapter", () => {
       (agent as any).stream = streamMock;
       (agent as any).approveToolCall = approve;
       (agent as any).declineToolCall = decline;
-      return { agent, approve, decline };
+      return { agent, streamMock, approve, decline };
     }
 
     const payload = { toolCallId: "tc-1", toolName: "deleteRecord", args: { id: "abc" }, resumeSchema: "" };
@@ -1521,6 +1524,20 @@ describe("MastraAdapter", () => {
       expect(requestContext.get("threadId")).toBe(defaultOptions.conversationId);
     });
 
+    for (const action of ["RENDERABLE_ACTION_SUBMIT", "RENDERABLE_ACTION_DECLINE"] as const) {
+      test(`resumes after ${action} with the turn's trace metadata`, async () => {
+        const { agent, streamMock, approve, decline } = agentWithApproval(payload, textThenFinish("ok"));
+        const render = mock(async () => ({ id: "r", action }));
+
+        await new MastraAdapter(agent).stream("delete abc", createHooks(), { ...defaultOptions, render });
+
+        const resumed = action === "RENDERABLE_ACTION_SUBMIT" ? approve : decline;
+        const initial = (streamMock.mock.calls[0] as any[])[1].tracingOptions;
+        expect(initial.metadata.userId).toBe(defaultOptions.userId);
+        expect((resumed.mock.calls[0] as any[])[0].tracingOptions).toEqual(initial);
+      });
+    }
+
     test("declines when the surface cannot render (UnsupportedRenderableError)", async () => {
       const { agent, approve, decline } = agentWithApproval(payload, textThenFinish("ok"));
       const adapter = new MastraAdapter(agent);
@@ -1540,12 +1557,13 @@ describe("MastraAdapter", () => {
       const agent = new Agent({
         id: "t", name: "T", model: modelFromParts(textParts(["x"])), instructions: "t",
       });
-      (agent as any).stream = mock(async () =>
+      const streamMock = mock(async () =>
         segment("run-2", [{ type: "tool-call-suspended", payload: pausePayload }])
       );
+      (agent as any).stream = streamMock;
       const resume = mock(async () => segment("run-2", continuation));
       (agent as any).resumeStream = resume;
-      return { agent, resume };
+      return { agent, streamMock, resume };
     }
 
     const payload = {
@@ -1574,6 +1592,19 @@ describe("MastraAdapter", () => {
       expect(resume.mock.calls[0][1]).toMatchObject({ runId: "run-2", toolCallId: "tc-9" });
       expect(hooks.chunks).toEqual(["72F"]);
       expect(hooks.finishCount).toBe(1);
+    });
+
+    test("resumes with the turn's trace metadata", async () => {
+      const { agent, streamMock, resume } = agentWithSuspend(payload, textThenFinish("72F"));
+      const elicit = mock(async () => ({
+        id: "e", action: "RENDERABLE_ACTION_SUBMIT", contentJson: JSON.stringify({ city: "SF" }),
+      }));
+
+      await new MastraAdapter(agent).stream("weather", createHooks(), { ...defaultOptions, elicit });
+
+      const initial = (streamMock.mock.calls[0] as any[])[1].tracingOptions;
+      expect(initial.metadata.userId).toBe(defaultOptions.userId);
+      expect((resume.mock.calls[0] as any[])[1].tracingOptions).toEqual(initial);
     });
 
     test("aborts the turn on CANCEL without resuming", async () => {
@@ -1637,6 +1668,74 @@ describe("MastraAdapter", () => {
       expect(hooks.chunks).toEqual([]);
       expect(hooks.finishCount).toBe(1);
     });
+  });
+
+  describe("resumed run tracing", () => {
+    const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+    const toolCallParts: LanguageModelV2StreamPart[] = [
+      { type: "tool-call", toolCallId: "call-1", toolName: "myTool", input: JSON.stringify({ x: "a" }) },
+      { type: "finish", finishReason: "tool-calls", usage },
+    ];
+
+    function tracedAgent(kind: "approval" | "suspend") {
+      const ended: Array<{ name: string; traceId: string; metadata?: Record<string, unknown> }> = [];
+      const exporter = {
+        name: "capture",
+        exportTracingEvent: async (e: any) => {
+          if (e.type === "span_ended") ended.push(e.exportedSpan);
+        },
+        flush: async () => {},
+        shutdown: async () => {},
+      };
+      let calls = 0;
+      const model = new MastraLanguageModelV2Mock({
+        provider: "test",
+        modelId: "test-model",
+        doStream: async () => ({ stream: streamFromParts(calls++ === 0 ? toolCallParts : textParts(["done"])) }),
+      });
+      const inputSchema = z.object({ x: z.string() });
+      const myTool = kind === "approval"
+        ? createTool({ id: "myTool", description: "t", inputSchema, requireApproval: true, execute: async () => ({ ok: true }) })
+        : createTool({
+            id: "myTool", description: "t", inputSchema,
+            suspendSchema: z.object({ q: z.string() }),
+            resumeSchema: z.object({ answer: z.string() }),
+            execute: async (_input, ctx: any) =>
+              ctx.agent.resumeData ? { ok: ctx.agent.resumeData.answer } : ctx.agent.suspend({ q: "?" }),
+          });
+      const agent = new Agent({ id: "a", name: "A", instructions: "t", model, tools: { myTool } });
+      new Mastra({
+        agents: { a: agent },
+        storage: new InMemoryStore(),
+        logger: false,
+        observability: new Observability({ configs: { t: { serviceName: "t", exporters: [exporter as any] } } }),
+      });
+      return { agent, ended };
+    }
+
+    const channelTurn: StreamOptions = { conversationId: "C1-1.1", userId: "U_ASKER" };
+    const cases = [
+      ["approval", "approve", { render: async () => ({ id: "r", action: "RENDERABLE_ACTION_SUBMIT" }) }],
+      ["approval", "decline", { render: async () => ({ id: "r", action: "RENDERABLE_ACTION_DECLINE" }) }],
+      ["suspend", "resume", {
+        elicit: async () => ({ id: "e", action: "RENDERABLE_ACTION_SUBMIT", contentJson: JSON.stringify({ answer: "yes" }) }),
+      }],
+    ] as const;
+
+    for (const [kind, label, surface] of cases) {
+      test(`every span of a turn resumed by ${label} carries the user`, async () => {
+        const { agent, ended } = tracedAgent(kind);
+
+        await new MastraAdapter(agent).stream("hi", createHooks(), { ...channelTurn, ...surface } as StreamOptions);
+        await new Promise((r) => setTimeout(r, 50));
+
+        const resumedRoot = ended.find((s) => s.name.endsWith("(resumed)"));
+        expect(resumedRoot, "the turn should pause and resume").toBeDefined();
+        const inTurn = ended.filter((s) => s.traceId === resumedRoot!.traceId);
+        const missingUser = inTurn.filter((s) => s.metadata?.userId !== "U_ASKER").map((s) => s.name);
+        expect(missingUser, "spans without mastra.metadata.userId fall back to the conversation").toEqual([]);
+      });
+    }
   });
 });
 
