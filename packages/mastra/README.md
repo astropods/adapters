@@ -76,27 +76,59 @@ const agent = new Agent({
 
 `defaultOptions` applies to a run resumed after an approval or a form too.
 
-A run that still hits the limit ends on a tool call with no text, and the user gets no reply. The adapter sends only what the model writes. To tell the user, add a stream transform. Mastra 1.87 and later mark the final `finish` chunk with `stopCause: "max_steps"`:
+A run that still hits the limit ends on a tool call, so the model never finishes: the user sees only what it wrote before, often nothing. The adapter sends only what the model writes. To tell the user, add a stream transform. Mastra 1.87 and later mark the final `finish` chunk with `stopCause: "max_steps"`:
 
 ```ts
 import { TransformStream } from "node:stream/web";
 import type { ChunkType } from "@mastra/core/stream";
 
-const STEP_LIMIT_NOTE = "I ran out of steps before I could answer. Ask again, or narrow the question.";
+/** Sent when a run hits maxSteps before the model finishes. */
+const STEP_LIMIT_NOTE =
+  "I ran out of steps before I could finish. Ask again, or narrow the question.";
 
-export function stepLimitNote() {
-  let lastChar = "";
+/**
+ * The last character of text each run has streamed. A run resumed after a
+ * confirmation is a new stream with a new transform, but the same runId, so
+ * the note still knows whether text came before the pause. Entries aren"t
+ * removed at finish: Mastra builds one transform per fullStream reader, and a
+ * run can have more than one. The map keeps the MAX_TRACKED_RUNS most recent.
+ */
+const lastCharByRun = new Map<string, string>();
+const MAX_TRACKED_RUNS = 1000;
+
+function rememberLastChar(runId: string, char: string) {
+  lastCharByRun.delete(runId);
+  lastCharByRun.set(runId, char);
+  if (lastCharByRun.size > MAX_TRACKED_RUNS) {
+    const oldest = lastCharByRun.keys().next().value;
+    if (oldest !== undefined) lastCharByRun.delete(oldest);
+  }
+}
+
+/**
+ * Adds STEP_LIMIT_NOTE to the reply when Mastra stops a run at maxSteps
+ * (stopCause "max_steps"). Without it the run ends on a tool call, and Slack
+ * gets no reply, or only what the model wrote before. It runs on the stream
+ * the adapter reads, so Mastra"s own step, usage and memory records are
+ * untouched.
+ */
+function stepLimitNote() {
   return new TransformStream<ChunkType, ChunkType>({
     transform(chunk, controller) {
-      if (chunk.type === "text-delta") lastChar = chunk.payload.text.at(-1) ?? lastChar;
-      if (chunk.type === "finish" && chunk.payload.stopCause === "max_steps") {
-        const gap = !lastChar ? "" : lastChar === "\n" ? "\n" : "\n\n";
-        controller.enqueue({
-          type: "text-delta",
-          runId: chunk.runId,
-          from: chunk.from,
-          payload: { id: "step-limit-note", text: `${gap}${STEP_LIMIT_NOTE}` },
-        });
+      if (chunk.type === "text-delta" && chunk.payload.text) {
+        rememberLastChar(chunk.runId, chunk.payload.text.at(-1) ?? "");
+      }
+      if (chunk.type === "finish") {
+        const lastChar = lastCharByRun.get(chunk.runId) ?? "";
+        if (chunk.payload.stopCause === "max_steps") {
+          const gap = !lastChar ? "" : lastChar === "\n" ? "\n" : "\n\n";
+          controller.enqueue({
+            type: "text-delta",
+            runId: chunk.runId,
+            from: chunk.from,
+            payload: { id: "step-limit-note", text: `${gap}${STEP_LIMIT_NOTE}` },
+          });
+        }
       }
       controller.enqueue(chunk);
     },
