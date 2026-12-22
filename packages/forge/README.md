@@ -7,7 +7,7 @@ A Claude Agent SDK-shaped adapter that runs [Postman forge](https://github.com/p
 - Node.js 22 or later. When Node is absent but Bun is available, the adapter uses Bun to run forge. Windows is not supported.
 - A forge release containing the ACP SDK feature set. The adapter checks the feature advertisement at startup and throws `ForgeVersionError` for older forge versions.
 - The `forge` executable on `PATH`, `FORGE_BIN`, `options.pathToForgeExecutable`, or the optional `@postman-eng/forge` peer in `node_modules`. The npm package deliberately does not install forge or any platform binaries by default.
-- Forge chooses the model. It signs in with `GATEWAY_KEY`, taken from `options.env` or from the process's own environment. Anthropic credentials and model or provider variables are never passed to it. `GATEWAY_KEY=placeholder` is enough to run the tests, which use a scripted model.
+- Forge chooses the model. It signs in with `GATEWAY_KEY`, taken from `options.env` or from the process's own environment. Claude's sign-in variables (`ANTHROPIC_API_KEY` and names that start with it, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_OAUTH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`) and forge's own model and provider variables are not passed to it. `GATEWAY_KEY=placeholder` is enough to run the tests, which use a scripted model.
 - Zod. Tools you define may use Zod 3.25 or later, or Zod 4.
 - `Glob` and `Grep` need ripgrep: `rg` on `PATH`, or the copy forge installs beside itself.
 
@@ -42,7 +42,7 @@ The adapter spawns one `forge acp` process per query. A string prompt has one tu
 
 ### Custom and remote MCP tools
 
-SDK servers are connected in-process. `stdio`, `http` and `sse` servers have one MCP client each for the whole query. The adapter puts all of them behind one HTTP server on loopback, with a random token, and writes its address into forge's temporary config. `${NAME}` and `${NAME:-default}` in a server's `command`, `args`, `env`, `url` and `headers` are read from the query's environment; a server that needs a variable that is not set is reported as `failed`. A `stdio` server gets the query's environment without `GATEWAY_KEY` and forge's own variables. A tool call has no time limit, and a cancelled turn cancels it.
+SDK servers are connected in-process, and queries that run at the same time may share one. `stdio`, `http` and `sse` servers have one MCP client each for the whole query. The adapter puts all of them behind one HTTP server on loopback, with a random token, and writes its address into forge's temporary config. `${NAME}` and `${NAME:-default}` in a server's `command`, `args`, `env`, `url` and `headers` are read from the query's environment; a server that needs a variable that is not set is reported as `failed`. A `stdio` server gets the query's environment without `GATEWAY_KEY` and forge's own variables. A tool call has no time limit, and a cancelled turn cancels it.
 
 **Unaliased forge MCP tools use route B:** the model discovers and invokes them through Bash, not native function calls:
 
@@ -56,11 +56,11 @@ Read the input schema before a call. In messages, hooks and permission checks su
 
 `toolAliases` maps a built-in name to `mcp__<server>__<tool>`, and the model then calls that tool natively, with the target's description and schema. Messages, hooks, permission rules and spans use the target's name. The built-in it replaces is gone, so with `Bash` aliased no model call can reach a shell on the adapter's host. `options.forge.nativeTools` offers more MCP tools natively without replacing a built-in.
 
-`tools: string[]` is an exact list: a call to a built-in it leaves out is refused, for sub-agents too. Aliased tools are offered whether or not they are in it. `Glob`, `Grep`, `Skill`, `StructuredOutput` and `SubagentHandback` are hosted by the adapter and keep those names. They are offered when `tools` asks for them, or when `skills`, `outputFormat` or `agents` need them. `Glob` and `Grep` run on the adapter's host; a search outside `cwd` and `additionalDirectories` needs permission like any other call. The server names `forge_adapter` and `structured_output` are reserved.
+`tools: string[]` is an exact list: a call to a built-in it leaves out is refused, for sub-agents too. Aliased tools are offered whether or not they are in it. `Glob`, `Grep`, `Skill`, `StructuredOutput` and `SubagentHandback` are hosted by the adapter and keep those names. They are offered when `tools` asks for them, when `skills`, `outputFormat` or `agents` need them, or, with no `tools` list, when a sub-agent's definition lists them. A tool `disallowedTools` names whole is not offered. `Glob` and `Grep` run on the adapter's host; a search outside `cwd` and `additionalDirectories` needs permission like any other call. The server names `forge_adapter` and `structured_output` are reserved.
 
 ### Sub-agents
 
-`agents` defines sub-agents by name, and the model starts one with the `Agent` tool. A definition without `tools` has every tool of the agent that starts it. Its `model` is ignored, and the text of its `skills` is put in its prompt. Each sub-agent is a separate forge process with the same hooks, permission rules and servers: a hook sees its calls with `agent_id` and `agent_type`. Its messages arrive as it works, with `parent_tool_use_id` set to the call that started it, between a `task_started` and a `task_notification` message, and its tokens count toward the result and `maxBudgetUsd`. A report it sends with `SubagentHandback` is the result its parent reads. Call ids are unique within a query: an id a sub-agent shares with another session is given a suffix.
+`agents` defines sub-agents by name, and the model starts one with the `Agent` tool. A definition without `tools` has every tool of the session. A fork, or a sub-agent started without a type, has the tools of the named sub-agent it was started inside. These limits are firm when `Bash` is aliased: forge's own `Bash` is a shell on the host, and can reach whatever the process can. Its `model` is ignored, and the text of its `skills` is put in its prompt. Each sub-agent is a separate forge process with the same hooks, permission rules and servers: a hook sees its calls with `agent_id` and `agent_type`. Its messages arrive as it works, with `parent_tool_use_id` set to the call that started it, between a `task_started` and a `task_notification` message, and its tokens count toward the result and `maxBudgetUsd`. A report it sends with `SubagentHandback` is the result its parent reads, even when the sub-agent then meets a limit. An id a sub-agent's call shares with another session is given a suffix; within one session a model may use an id again in a later reply, so match a result to the call before it.
 
 ### Permissions
 
@@ -72,14 +72,15 @@ Claude permission modes map as follows:
 | `acceptEdits` | `strict` | Edits inside `cwd` and `additionalDirectories` are allowed; the rest go to `canUseTool` |
 | `bypassPermissions` | `yolo` | Requires `allowDangerouslySkipPermissions: true` |
 | `plan` | `plan` | MCP allows only tools with `readOnlyHint` |
-| `dontAsk` | `strict` | Deny unless allowed by `allowedTools` |
-| `auto` | `safe-yolo` | A judge model allows or denies each call by `settings.autoMode`, or by forge's default rules. Nobody is asked |
+| `dontAsk` | `strict` | Deny what would be asked about: all but `allowedTools`, reads inside `cwd`, and commands that only read |
+| `auto` | `safe-yolo` | A judge model allows or denies each call by `settings.autoMode`, or by forge's default rules. Nobody is asked. Three denials in a row end the turn with `error_during_execution` |
 
-One order decides every call, for the root and for sub-agents: `PreToolUse` hooks, then `disallowedTools`, then a hook's `allow` or `allowedTools`, then the mode. A hook that throws, or does not answer within its `timeout`, blocks the call.
+One order decides every call, for the root and for sub-agents: `PreToolUse` hooks, then `disallowedTools`, then a hook's `ask`, then a hook's `allow` or `allowedTools`, then the mode. A hook's `ask` goes to `canUseTool` in every mode. In the modes that ask, a sub-agent's commands and edits always do. A hook that throws, or does not answer within its `timeout`, blocks the call.
 
 - Rules take the SDK's forms: `Bash`, `Bash(npm test:*)`, `mcp__server`, `mcp__server__*` and `mcp__server__tool`. An allow rule for a command covers that one plain command, and nothing chained, piped or substituted into it. A deny rule matches any part of a longer command.
+- `Read(…)`, `Edit(…)`, `Glob(…)` and `Grep(…)` take a path: `src/**` and `/src/**` start in `cwd`, `~/x` at home and `//x` at the root of the disk. A deny rule also covers a bare name at any depth, everything under a folder it names, and links to it. It covers that tool only: `Read(.env)` does not stop `cat .env`. `Agent(type)` and `Skill(name)` work too. Any other deny rule in brackets that could never apply throws.
 - `canUseTool` receives `{ signal, toolUseID, requestId, title, agentID }`. A deny's message reaches the model. `updatedPermissions` may add session rules; any other update is a denial.
-- An input changed by a `PreToolUse` hook is what is judged and run, for any tool. An input changed by `canUseTool` is used for MCP tools and denied for forge's own.
+- An input changed by a `PreToolUse` hook is what is judged and run, for any tool. Writing to the input it was given changes nothing. An input changed by `canUseTool` is used for MCP tools, and for the root denied for forge's own.
 - `setPermissionMode()` asks for the same consent as the option: `bypassPermissions` needs `allowDangerouslySkipPermissions: true`.
 - `permission_denials` in the result lists calls refused by a rule, a mode, `canUseTool` or the judge. A hook's own block is not one, as in the SDK.
 
@@ -146,6 +147,8 @@ Set `OTEL_EXPORTER_OTLP_ENDPOINT` to enable the shared Astro provider. Each turn
 - Unaliased route B calls need discovery and schema reads before the first MCP call. Native aliases avoid that for their target tools.
 - ACP sessions omit forge's `Job` and `AgentMessage` tools, and forge's command deadline applies.
 - An input changed by `canUseTool` is denied for forge's built-in tools; change it in a `PreToolUse` hook.
+- An answer from a hook or from `canUseTool` that takes over ten minutes comes too late: forge stops waiting and denies the call.
+- Documents: text ones are put in the prompt. Any other kind is left out, with a warning, and the model is told so.
 - File checkpointing/rewind and mid-session MCP changes are unsupported.
 - Windows is unsupported.
 

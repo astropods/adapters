@@ -21,11 +21,12 @@ describe("factory model and environment controls", () => {
     const root = await mkdtemp(join(tmpdir(), "forge-model-env-")); cleanup.push(() => rm(root, { recursive: true, force: true }));
     const environment = createQueryEnvironment(normalizeOptions({ ...options, cwd: root, persistSession: false, env: {
       FORGE_MODEL: "claude-inherited", FORGE_PROVIDER: "anthropic", FORGE_SERVED_MODEL: "global.zai.glm-5.3",
+      ANTHROPIC_CUSTOM_HEADERS: "Authorization: Bearer x", AWS_BEARER_TOKEN_BEDROCK: "not-for-forge", ANTHROPIC_API_KEY_JSON: "{}", FORGE_AGENT_LIMITS: "boss",
       ANTHROPIC_API_KEY: "not-for-forge", ANTHROPIC_AUTH_TOKEN: "not-for-forge", CLAUDE_CODE_OAUTH_TOKEN: "not-for-forge",
       GATEWAY_KEY: "placeholder", FORGE_CREDENTIALS_PATH: "/secret/credentials.json",
     } }));
     cleanup.push(() => environment.cleanup());
-    for (const key of ["FORGE_MODEL", "FORGE_PROVIDER", "FORGE_SERVED_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "FORGE_CREDENTIALS_PATH"]) expect(environment.env[key]).toBeUndefined();
+    for (const key of ["FORGE_MODEL", "FORGE_PROVIDER", "FORGE_SERVED_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "FORGE_CREDENTIALS_PATH", "ANTHROPIC_CUSTOM_HEADERS", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_API_KEY_JSON", "FORGE_AGENT_LIMITS"]) expect(environment.env[key]).toBeUndefined();
     expect(environment.env.GATEWAY_KEY).toBe("placeholder");
     expect(environment.env.FORGE_FLAGS).toBe("off");
     const config = JSON.parse(await readFile(join(environment.home, "config.json"), "utf8"));

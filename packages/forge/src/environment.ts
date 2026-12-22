@@ -5,13 +5,15 @@ import { forgeRuntimeEnvironment } from "./binary.js";
 import { forgeApprovalMode, forgeEffort } from "./options.js";
 import { providerConfig, testProviderModel } from "./provider.js";
 import { testProvider } from "./internal-test-options.js";
-import { forgeToolConfiguration } from "./tool-aliases.js";
+import { real } from "./search.js";
+import { offeredTools } from "./tool-aliases.js";
 import type { NormalizedOptions } from "./options.js";
 
 const LINEAGE = [
   "FORGE_PARENT_SESSION",
   "FORGE_FROM",
   "FORGE_AGENT_PROFILE",
+  "FORGE_AGENT_LIMITS",
   "FORGE_SPAWN_TICKET",
   "FORGE_DEPTH",
   "FORGE_TREE_ROOT",
@@ -23,12 +25,8 @@ const LINEAGE = [
   "FORGE_PROVIDER",
   "FORGE_SERVED_MODEL",
 ];
-const ANTHROPIC_KEYS = [
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_AUTH_TOKEN",
-  "ANTHROPIC_BASE_URL",
-  "CLAUDE_CODE_OAUTH_TOKEN",
-];
+/** Sign-ins for Claude, which forge has no use for and its shell would show. */
+const ANTHROPIC_KEYS = /^(ANTHROPIC_(API_KEY|AUTH_TOKEN|BASE_URL|CUSTOM_HEADERS)|CLAUDE_CODE_OAUTH_TOKEN|AWS_BEARER_TOKEN_BEDROCK)/;
 export type QueryEnvironment = {
   root: string;
   home: string;
@@ -82,7 +80,7 @@ function childEnvironment(
   env.PATH ??= process.env.PATH;
   env.GATEWAY_KEY ??= process.env.GATEWAY_KEY;
   if (env.GATEWAY_KEY === undefined) delete env.GATEWAY_KEY;
-  for (const key of [...LINEAGE, ...ANTHROPIC_KEYS]) delete env[key];
+  for (const key of Object.keys(env)) if (LINEAGE.includes(key) || ANTHROPIC_KEYS.test(key)) delete env[key];
   env.FORGE_HOME = home;
   env.FORGE_SESSION_DIR = sessionDir;
   env.FORGE_PARENT_SESSION = "";
@@ -118,7 +116,7 @@ function configDocument(options: NormalizedOptions): Record<string, unknown> {
   const rules = Object.fromEntries((["environment", "allow", "soft_deny", "hard_deny"] as const).map((key) => [key, settings?.autoMode?.[key] ?? ["$defaults"]]));
   return {
     ...providerConfig(options),
-    ...forgeToolConfiguration(options),
+    ...offeredTools(options),
     approval: { mode: forgeApprovalMode(options), rules },
     ...(options.forge.modules ? { modules: options.forge.modules } : {}),
     ...(settings?.autoCompactEnabled !== undefined ? { autoCompact: settings.autoCompactEnabled } : {}),
@@ -140,13 +138,14 @@ function writeConfig(home: string, config: Record<string, unknown>): void {
 }
 export function newestSessionForCwd(sessionDir: string, cwd: string): string | undefined {
   const candidates: { id: string; mtime: number }[] = [];
+  const here = real(cwd);
   for (const name of readdirSync(sessionDir)) {
     if (!name.endsWith(".jsonl")) continue;
     try {
       const path = join(sessionDir, name);
       const { type, payload } = JSON.parse(readFileSync(path, "utf8").split("\n", 1)[0]) as { type?: string; payload?: { cwd?: string; parent_session?: string } };
       // A sub-agent's session is not a conversation to continue.
-      if (type === "session_start" && payload?.cwd === cwd && !payload.parent_session) candidates.push({ id: name.slice(0, -6), mtime: statSync(path).mtimeMs });
+      if (type === "session_start" && payload?.cwd !== undefined && real(payload.cwd) === here && !payload.parent_session) candidates.push({ id: name.slice(0, -6), mtime: statSync(path).mtimeMs });
     } catch {
       // Incomplete transcripts cannot be selected automatically.
     }

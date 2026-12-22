@@ -148,6 +148,19 @@ describe("who decides", () => {
     const alone = await play(await of({ calls: [bash("c1", "printf hello")] }));
     expect(resultOf(alone).permission_denials).toHaveLength(1);
   });
+  test("a changed input is compared as it is sent, so an undefined value does not refuse it", async () => {
+    const { ran, options } = sandbox();
+    let asked = 0;
+    const w = await of({ calls: [mcpCall("c1", "factory", "read", { file_path: "/a" })] });
+    await play(w, { ...options, permissionMode: "auto", hooks: { PreToolUse: on((input) => { asked++; return specific("PreToolUse", { permissionDecision: "allow", updatedInput: { ...input.tool_input, limit: undefined } }); }) } });
+    expect([ran, asked]).toEqual([[{ file_path: "/a" }], 1]);
+  });
+  test("every refusal is listed, though a model gives two calls one id", async () => {
+    const { options } = sandbox();
+    const w = await of({ calls: [bash("bash_0", "one")] }, { calls: [bash("bash_0", "two")] });
+    const messages = await play(w, { ...options, permissionMode: "dontAsk" });
+    expect(resultOf(messages).permission_denials.map((denial: any) => denial.tool_input.command)).toEqual(["one", "two"]);
+  });
   test("an id the model uses again is a new call: nothing approved for the first one runs twice", async () => {
     const { ran, options } = sandbox();
     const w = await of({ calls: [bash("bash_0", "deploy-ONCE")] }, { calls: [bash("bash_0", "JUDGE-DENY")] }, { calls: [bash("bash_0", "ls")] });
@@ -179,6 +192,15 @@ describe("the bridge's question", () => {
     await ask("c1");
     expect([await run("c2"), await run("c1", "other"), await run("c1", "t", { a: 2 }), await run("c1", "t", undefined, "child")]).toEqual([false, false, false, false]);
     expect([await run("c1"), await run("c1")]).toEqual([true, false]);
+    // A second run, or another tool, has to come from a command that is running.
+    const longer = (session: string, agent: string | null) => decisions.answer({ event: "PreToolUse", session_id: session, agent_id: agent, tool_use_id: "bash_0", tool_name: "Bash", tool_input: { command: "x; forge mcp call s t" } }, signal);
+    const why = async (session: string, call = "bash_0") => { const answer = await decisions.authorize({ session, call, server: "s", tool: "t", args: {}, signal }); return answer.allow ? "ran" : answer.reason; };
+    options.allowedTools = ["mcp__s__t"];
+    await longer("child", "child");
+    expect([await why("child"), await why("root"), await why("root", "c1"), await why("stranger")]).toEqual(["ran", expect.stringContaining("no command of this session"), "ran", expect.stringContaining("no command of this session")]);
+    await decisions.answer({ event: "PostToolUse", session_id: "child", agent_id: "child", tool_use_id: "bash_0", tool_name: "Bash", tool_input: {}, tool_response: "", exit_code: 0 }, signal);
+    expect(await why("child")).toContain("no command of this session");
+    options.allowedTools = [];
     await ask("c3");
     await decisions.answer({ event: "PermissionDenied", session_id: "root", agent_id: null, tool_use_id: "c3", tool_name: "Bash", tool_input: {}, reason: "no" }, signal);
     expect(await run("c3")).toBe(false);

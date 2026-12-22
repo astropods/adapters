@@ -34,6 +34,8 @@ let prompts = 0;
 let replies = 0;
 let seq = 0;
 const types = new Map<string, string>();
+/** The named agent whose tools bound a child that has no name of its own. */
+const limits = new Map<string, string>();
 
 async function handle({ id, method, params }: any): Promise<void> {
   const reply = (result: unknown): void => send({ id, result });
@@ -46,6 +48,8 @@ async function handle({ id, method, params }: any): Promise<void> {
       });
     case "session/new": {
       const forge = params._meta?.forge ?? {};
+      const missing = await missingAlias();
+      if (missing) return send({ id, error: { code: -32603, message: missing } });
       root = forge.sessionId ?? randomUUID();
       if (forge.forkFrom && !existsSync(transcript(forge.forkFrom))) return send({ id, error: { code: -32602, message: `no session ${forge.forkFrom}` } });
       const copied = forge.forkFrom ? readFileSync(transcript(forge.forkFrom), "utf8").split("\n").filter(Boolean).slice(1) : [];
@@ -65,6 +69,7 @@ async function handle({ id, method, params }: any): Promise<void> {
     case "session/prompt": {
       cancelled = new AbortController();
       log({ kind: "prompt", prompt: params.prompt });
+      if (params.prompt.some((block: any) => block.type === "image" && block.mimeType === "image/bmp")) return send({ id, error: { code: -32602, message: "unsupported image type image/bmp" } });
       write(root, "user_msg", { from: "prompt" });
       const answer = await prompt(prompts++);
       return "error" in answer ? send({ id, error: answer.error }) : reply(answer);
@@ -139,6 +144,11 @@ async function runCall(call: FakeCall, session: string, messageId?: string): Pro
   };
   const show = (value: Record<string, unknown>): void => { if (session === root) update({ toolCallId: call.id, ...value }); };
   const before = await hook("PreToolUse", payloadOf(call.input), session);
+  // Cancelled while the hook was thinking: the call ends without having been announced.
+  if (cancelled.signal.aborted) {
+    show({ sessionUpdate: "tool_call_update", messageId, status: "failed", rawOutput: { exitCode: -1, output: "[Request interrupted by user]" } });
+    return { payload: payloadOf(call.input), output: "[Request interrupted by user]" };
+  }
   show({ sessionUpdate: "tool_call", messageId, title: call.name, status: "pending", rawInput: call.input, _meta: { forge: { model: "stub-model", messageId, tool: { name: call.name, input: call.input }, ...(payloadOf(call.input).mcp ? { mcp: payloadOf(call.input).mcp } : {}) } } });
   const input = before.updatedInput ?? call.input;
   const payload = payloadOf(input);
@@ -194,9 +204,11 @@ async function builtIn(call: FakeCall, input: Record<string, unknown>, session: 
 }
 /** A sub-agent: a session of its own that asks the same hooks, whose transcript names the call that started it. */
 async function agent(call: FakeCall, parent: string): Promise<{ exitCode: number; output: string }> {
-  const { session = randomUUID(), replies: said, report, delayMs = 0 } = call.child!;
+  const { session = randomUUID(), replies: said, report, delayMs = 0, status = "done" } = call.child!;
   write(session, "session_start", { parent_session: parent, parent_call: call.id, agent_type: call.input.subagent_type, label: call.input.description, depth: 1 });
   types.set(session, String(call.input.subagent_type ?? ""));
+  const bound = types.get(session) && types.get(session) !== "fork" ? undefined : limits.get(parent) ?? (types.get(parent) === "fork" ? undefined : types.get(parent));
+  if (bound) limits.set(session, bound);
   write(session, "user_msg", { text: String(call.input.prompt ?? "") });
   for (const [index, reply] of said.entries()) {
     if (delayMs) await Bun.sleep(delayMs);
@@ -207,8 +219,9 @@ async function agent(call: FakeCall, parent: string): Promise<{ exitCode: number
     if (reply.calls && await batch(reply.calls, session)) break;
   }
   await hook("Stop", { status: "done", stop_hook_active: false }, session);
-  write(session, "report", { status: "done", summary: report, turns: said.length });
-  write(session, "session_end", { exit_status: "done" });
+  write(session, "report", { status, summary: report, turns: said.length });
+  write(session, "session_end", { exit_status: status });
+  if (status !== "done") return { exitCode: 1, output: `\n\nreport: {"status":"${status}"}` };
   return { exitCode: 0, output: `${report}\n\nreport: {"status":"done"}\n\ntranscript: ${transcript(session)}` };
 }
 
@@ -227,7 +240,7 @@ async function hook(event: string, payload: Record<string, unknown>, session: st
   const entry = readConfig().hooks?.[event]?.[0];
   if (!entry) return {};
   const child = session !== root;
-  const body = { event, session_id: session, parent_session_id: child ? root : null, agent_id: child ? session : null, ...(child && types.get(session) ? { agent_type: types.get(session) } : {}), transcript_path: transcript(session), cwd: process.cwd(), ...payload };
+  const body = { event, session_id: session, parent_session_id: child ? root : null, agent_id: child ? session : null, ...(child && types.get(session) ? { agent_type: types.get(session) } : {}), agent_limits: limits.get(session) ?? null, transcript_path: transcript(session), cwd: process.cwd(), ...payload };
   let answer: any;
   try {
     const response = await fetch(entry.url, { method: "POST", headers: { ...entry.headers, "content-type": "application/json" }, body: JSON.stringify(body), signal: cancelled.signal });
@@ -254,12 +267,25 @@ async function callMcp(server: string, tool: string, input: Record<string, unkno
   if (!entry) return { isError: true, content: [{ type: "text", text: `unknown MCP server ${server}` }] };
   const values: Record<string, string> = { FORGE_PARENT_CALL: call, FORGE_PARENT_SESSION: session };
   const headers = Object.fromEntries(Object.entries(entry.headers as Record<string, string>).map(([name, value]) => [name, value.replace(/\$\{([^}]+)\}/g, (_, key) => values[key] ?? "")]));
-  const response = await fetch(entry.url, {
-    method: "POST", headers: { ...headers, "content-type": "application/json", accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: input } }),
-  });
-  const payload = await response.json() as any;
+  const payload = await askMcp(entry.url, headers, "tools/call", { name: tool, arguments: input });
   return payload.result ?? { isError: true, content: [{ type: "text", text: JSON.stringify(payload.error ?? payload) }] };
+}
+async function askMcp(url: string, headers: Record<string, string>, method: string, params: Record<string, unknown>): Promise<any> {
+  const response = await fetch(url, {
+    method: "POST", headers: { ...headers, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  return await response.json();
+}
+/** Forge opens no session with an alias for a tool its server does not list. */
+async function missingAlias(): Promise<string | undefined> {
+  const { toolAliases = {}, mcpServers = {} } = readConfig();
+  for (const [name, { server, tool }] of Object.entries(toolAliases as Record<string, { server: string; tool: string }>)) {
+    const entry = mcpServers[server];
+    if (!entry) return `[forge] unknown MCP server "${server}"`;
+    const { result } = await askMcp(entry.url, entry.headers, "tools/list", {});
+    if (!result.tools.some((listed: { name: string }) => listed.name === tool)) return `[forge] toolAliases.${name}: MCP server "${server}" has no tool "${tool}"`;
+  }
+  return undefined;
 }
 function textOf(result: any): string { return (result.content ?? []).map((block: any) => block.text ?? JSON.stringify(block)).join("\n"); }
 

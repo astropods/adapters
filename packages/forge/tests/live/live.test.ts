@@ -102,6 +102,24 @@ describe.skipIf(process.env.FORGE_LIVE !== "1")("real forge", () => {
     expect(toolResults(messages).find((message) => message.message.content[0].tool_use_id === parent)!.tool_use_result).toMatchObject({ status: "completed", agentType: "fork", content: [{ text: "finished" }] });
     expect(resultOf(messages)).toMatchObject({ result: "finished", num_turns: 4 });
   }, 60_000);
+  test("a sub-agent's limits hold for what it starts, and for a command that says it is the root's", async () => {
+    const w = await make();
+    const nest = (input: Record<string, unknown>, ...steps: string[]) => `TOOL:Agent ${JSON.stringify({ description: "look", ...input, prompt: script(...steps) }).replaceAll(";;", ";\\u003b")}`;
+    const read = `forge mcp call factory read '{"file_path":"/not-listed"}'`;
+    const own: Options = { tools: undefined, toolAliases: undefined, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, permissionPrompts: undefined, agents: { boss: { description: "d", prompt: "p", tools: ["Agent", "Bash"] } } };
+    await Promise.all([[`RUN:${read}`], [`RUN:FORGE_PARENT_SESSION=$FORGE_TREE_ROOT ${read}`], [nest({}, `RUN:${read}`)], [nest({ subagent_type: "fork" }, `RUN:${read}`)]].map((steps) => play(w, script(nest({ subagent_type: "boss" }, ...steps, "SAY:done"), "SAY:finished"), own)));
+    expect(w.ran).toEqual([]);
+    await play(w, script(`RUN:${read}`, "SAY:finished"), own);
+    expect(w.ran).toEqual([{ file_path: "/not-listed" }]);
+  }, 60_000);
+  test("a report survives the limit its sub-agent meets, and three denials end a run as an error", async () => {
+    const w = await make();
+    const agents = { reviewer: { description: "d", prompt: "p", maxTurns: 2 } };
+    const messages = await play(w, script(review("RUN:one", 'TOOL:SubagentHandback {"message":"THE REPORT"}', "RUN:two", "RUN:three"), "SAY:finished"), { agents });
+    expect(toolResults(messages).at(-1)).toMatchObject({ parent_tool_use_id: null, tool_use_result: { status: "completed", content: [{ text: "THE REPORT" }] }, message: { content: [{ is_error: false }] } });
+    expect(JSON.stringify(w.stub.requests.at(-1))).toContain("which then stopped: max_turns");
+    expect(resultOf(await play(w, script("RUN:JUDGE-DENY 1", "RUN:JUDGE-DENY 2", "RUN:JUDGE-DENY 3", "SAY:never")))).toMatchObject({ subtype: "error_during_execution", is_error: true, num_turns: 3 });
+  }, 60_000);
   test("a hook ends the run, or keeps it going", async () => {
     const w = await make();
     const stopped = await play(w, script("RUN:one", "RUN:two"), { hooks: { PostToolBatch: on(() => ({ continue: false, stopReason: "drain" })) } });

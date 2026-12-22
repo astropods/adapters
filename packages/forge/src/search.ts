@@ -28,9 +28,9 @@ export function insideRoots(options: Pick<Options, "cwd" | "additionalDirectorie
     return target === base || target.startsWith(base.endsWith(sep) ? base : `${base}${sep}`);
   });
 }
-/** The path with every existing part resolved; what does not exist yet stays as written. */
-function real(path: string): string {
-  try { return realpathSync(path); } catch {
+/** The path with every existing part resolved, in the letter case the disk has; what does not exist yet stays as written. */
+export function real(path: string): string {
+  try { return realpathSync.native(path); } catch {
     const parent = dirname(path);
     return parent === path ? path : join(real(parent), path.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
   }

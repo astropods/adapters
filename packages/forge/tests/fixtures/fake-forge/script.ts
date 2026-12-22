@@ -4,7 +4,7 @@ export type FakeCall = {
   name: string;
   input: Record<string, unknown>;
   /** For an Agent call: what its sub-agent does. */
-  child?: { session?: string; replies: (Pick<FakeReply, "text" | "calls" | "usage"> & { model?: string })[]; report: string; delayMs?: number };
+  child?: { session?: string; replies: (Pick<FakeReply, "text" | "calls" | "usage"> & { model?: string })[]; report: string; delayMs?: number; /** How it ended, when not well: its call then fails. */ status?: string };
 };
 export type FakeReply = {
   text?: string;

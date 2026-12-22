@@ -11,6 +11,10 @@ import { toolIdentity } from "./tools.js";
 
 type Spent = { usage: ForgeUsage; model?: string };
 type Reply = { id: string; model: string; text: string; thinking: string; said: { text: boolean; thinking: boolean }; usage?: ForgeUsage; stop?: string };
+/** What the adapter knows of a call that ended. */
+type EndedCall = (NonNullable<Parameters<typeof toolResult>[0]> & { tool?: Pick<CallRecord["tool"], "name" | "input"> }) | undefined;
+type Turn = { text: string; spent: Spent[]; denials: SDKPermissionDenial[]; refused: Set<object>; /** Tool uses whose results have not come. */ open: Set<string> };
+const newTurn = (): Turn => ({ text: "", spent: [], denials: [], refused: new Set(), open: new Set() });
 type Stream = { reply: Reply; block: number; kind?: "text" | "thinking" };
 
 /** Turns forge's updates for the root session into the SDK's messages: one assistant message per finished block, and the stream events that led to it. */
@@ -20,19 +24,21 @@ export class MessageAssembler {
   /** Replies whose stream has ended. A tool of theirs that starts late is reported whole, and their stream is not opened twice. */
   private readonly streamed = new Set<string>();
   private readonly spent: Spent[] = [];
-  private turn: { text: string; spent: Spent[]; denials: SDKPermissionDenial[] } = { text: "", spent: [], denials: [] };
+  private turn = newTurn();
   private sessionId = "";
   constructor(private readonly options: Pick<NormalizedOptions, "includePartialMessages">) {}
   setSession(sessionId: string): void { this.sessionId = sessionId; }
   beginTurn(): void {
-    this.turn = { text: "", spent: [], denials: [] };
+    this.turn = newTurn();
     this.reply = undefined;
     this.stream = undefined;
     this.streamed.clear();
   }
-  deny({ id, tool }: Pick<CallRecord, "id" | "tool">): void {
-    if (this.turn.denials.some((denial) => denial.tool_use_id === id)) return;
-    this.turn.denials.push({ tool_name: tool.name, tool_use_id: id, tool_input: tool.input });
+  /** Counts a refused call once. It is told apart by its record, since a model may give a later call the same id. */
+  deny(record: Pick<CallRecord, "id" | "tool">): void {
+    if (this.turn.refused.has(record)) return;
+    this.turn.refused.add(record);
+    this.turn.denials.push({ tool_name: record.tool.name, tool_use_id: record.id, tool_input: record.tool.input });
   }
   /** Tokens of a call that is not one of the root's replies: a sub-agent's, a rule judge's, a compaction's. */
   spend(call: Spent): void {
@@ -40,7 +46,7 @@ export class MessageAssembler {
     this.spent.push(call);
   }
   /** `record` is what the adapter knows of a call that ended: its full result, its sub-agent, or what a hook put in its place. */
-  update(update: AcpUpdate, record?: Parameters<typeof toolResult>[0]): SDKMessage[] {
+  update(update: AcpUpdate, record?: EndedCall): SDKMessage[] {
     switch (update.sessionUpdate) {
       case "agent_message_chunk": return this.chunk(update, "text");
       case "agent_thought_chunk": return this.chunk(update, "thinking");
@@ -88,6 +94,7 @@ export class MessageAssembler {
   private toolStart(update: AcpUpdate): SDKMessage[] {
     const id = update.toolCallId ?? randomUUID();
     const { name, input } = toolIdentity(update);
+    this.turn.open.add(id);
     const reply = this.replyOf(update);
     const out = [...this.blocks(reply), this.assistant(reply, [{ type: "tool_use", id, name, input }] as BetaMessage["content"])];
     if (!this.options.includePartialMessages || this.streamed.has(reply.id)) return out;
@@ -101,12 +108,18 @@ export class MessageAssembler {
     );
     return [...events, ...out];
   }
-  private toolEnd(update: AcpUpdate, record: Parameters<typeof toolResult>[0]): SDKMessage[] {
+  private toolEnd(update: AcpUpdate, record: EndedCall): SDKMessage[] {
     if (update.status !== "completed" && update.status !== "failed") return [];
-    const failed = update.status === "failed" || Number(update.rawOutput?.exitCode ?? 0) !== 0;
-    const text = String(update.rawOutput?.output ?? textContent(update) ?? (failed ? "[Request interrupted by user]" : ""));
-    const { content, value } = toolResult(record, text, failed);
-    return [...this.endStream(), {
+    const exited = update.status === "failed" || Number(update.rawOutput?.exitCode ?? 0) !== 0;
+    const text = String(update.rawOutput?.output ?? textContent(update) ?? (exited ? "[Request interrupted by user]" : ""));
+    const { content, value, failed } = toolResult(record, text, exited);
+    // Forge announces a call once its hooks have answered, so one cancelled before that ends without having started.
+    const unannounced = !this.turn.open.delete(update.toolCallId ?? "");
+    const tool = record?.tool ?? update._meta?.forge?.tool;
+    if (unannounced && !tool) return [];
+    const started = unannounced ? this.toolStart({ ...update, _meta: { ...update._meta, forge: { ...update._meta?.forge, tool: { name: tool!.name, input: tool!.input } } } }) : [];
+    this.turn.open.delete(update.toolCallId ?? "");
+    return [...started, ...this.endStream(), {
       type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: update.toolCallId ?? "", content, is_error: failed }] },
       tool_use_result: value, parent_tool_use_id: null, isSynthetic: true, uuid: randomUUID(), session_id: this.sessionId,
     }];

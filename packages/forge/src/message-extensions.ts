@@ -11,7 +11,7 @@ export function terminalReason(prompt: AcpPromptResult): TerminalReason {
   if (status === "max_turns" || prompt.stopReason === "max_turn_requests") return "max_turns";
   if (status === "hook_stopped") return "hook_stopped";
   if (status === "budget") return "budget_exhausted";
-  if (status === "cancelled" || prompt.stopReason === "cancelled") return "aborted_tools";
+  if (status === "cancelled" || status === "denied" || prompt.stopReason === "cancelled") return "aborted_tools";
   if (status === "error") return "api_error";
   if (status === "approval_pending") return "turn_setup_failed";
   return "completed";

@@ -15,11 +15,20 @@ const POLL_MS = 100;
 const LINGER_MS = 3_000;
 /** How long a finished Agent call waits for its sub-agent's last lines. They are written before the call ends, so this is a guard. */
 const SETTLE_MS = 2_000;
+/** How often older transcripts are looked at again while a call or a sub-agent runs: any of them may have been woken. */
+const RECHECK_MS = 1_000;
 /** An Agent call's result, in the shape of the SDK's own Agent tool. */
 export type AgentOutput = {
   status: "completed" | "async_launched";
   agentId: string;
   agentType?: string;
+  prompt: string;
+  /** The last reply's tokens, as in the SDK. */
+  usage: ReturnType<typeof anthropicUsage>;
+  /** For one started in the background. */
+  isAsync?: true;
+  description?: string;
+  outputFile?: string;
   /** The model of its last reply. Forge chooses one for each. */
   resolvedModel?: string;
   content: { type: "text"; text: string }[];
@@ -28,7 +37,10 @@ export type AgentOutput = {
   totalToolUseCount: number;
   /** Whether the content is a report the sub-agent handed over, which its parent's model has not read yet. */
   handedBack?: boolean;
+  /** What stopped it, when it did not end on its own. */
+  endedBy?: string;
 };
+export function publicAgentOutput({ handedBack: _handedBack, endedBy: _endedBy, ...output }: AgentOutput): Omit<AgentOutput, "handedBack" | "endedBy"> { return output; }
 type Start = { type: string; ts: string; parent_session?: string; parent_call?: string; agent_type?: string; label?: string; depth?: number };
 type Child = {
   id: string;
@@ -42,6 +54,7 @@ type Child = {
   tokens: number;
   toolUses: number;
   model?: string;
+  usage: ReturnType<typeof anthropicUsage>;
   begun: string;
   report?: { summary: string; status: string; ts: string };
   /** The Agent call this sub-agent answered has its result. */
@@ -72,6 +85,7 @@ export class AgentWatcher {
   /** First lines of sessions that are not ours, or not known to be yet. */
   private readonly strangers = new Map<string, Start>();
   private recheck = false;
+  private rechecked = 0;
   private openedAt = 0;
   private readonly open = new Set<string>();
   private root = "";
@@ -91,7 +105,7 @@ export class AgentWatcher {
   began(call: string): void { this.open.add(call); this.recheck = true; this.run(); }
   finished(call: string): void { this.open.delete(call); }
   stop(): void { this.stopped = true; }
-  async output(session: string, call: string, text: string): Promise<AgentOutput | undefined> {
+  async output(session: string, call: string, text: string, input: Record<string, unknown> = {}): Promise<AgentOutput | undefined> {
     const started = Date.now();
     this.recheck = true;
     for (;;) {
@@ -99,7 +113,7 @@ export class AgentWatcher {
       const child = [...this.children.values()].reverse().find((entry) => entry.session === session && entry.call === call && !entry.claimed);
       const waited = Date.now() - started;
       // A background launch answers with its session alone, and its report comes later.
-      if (child && (child.report || waited > SETTLE_MS || /^session: \S+\s*$/.test(text))) return this.outputOf(child, text);
+      if (child && (child.report || waited > SETTLE_MS || /^session: \S+\s*$/.test(text))) return this.outputOf(child, text, input);
       // No transcript names this call: it managed or messaged an agent instead of starting one.
       if (!child && waited > POLL_MS) return undefined;
       await delay(20);
@@ -111,16 +125,18 @@ export class AgentWatcher {
     this.scanning = next.catch(() => {});
     return next;
   }
-  private outputOf(child: Child, text: string): AgentOutput {
+  private outputOf(child: Child, text: string, input: Record<string, unknown>): AgentOutput {
     const handed = this.options.report(child.id);
     const said = handed ?? child.report?.summary ?? text;
     return {
       status: child.report ? "completed" : "async_launched", agentId: child.id,
       ...(child.start.agent_type ? { agentType: child.start.agent_type } : {}),
       ...(child.model ? { resolvedModel: child.model } : {}),
-      content: [{ type: "text", text: said }],
+      prompt: String(input.prompt ?? ""), content: [{ type: "text", text: said }], usage: child.usage,
+      ...(child.report ? {} : { isAsync: true as const, description: String(input.description ?? ""), outputFile: join(this.options.sessionDir, `${child.id}.jsonl`) }),
       totalDurationMs: child.report ? elapsed(child.begun, child.report.ts) : 0, totalTokens: child.tokens, totalToolUseCount: child.toolUses,
       ...(handed !== undefined && handed !== child.report?.summary ? { handedBack: true } : {}),
+      ...(child.report && child.report.status !== "done" ? { endedBy: child.report.status } : {}),
     };
   }
   private run(): void {
@@ -147,6 +163,8 @@ export class AgentWatcher {
     let names: string[];
     try { names = await readdir(this.options.sessionDir); } catch { return false; }
     let found = false;
+    if (Date.now() - this.rechecked >= RECHECK_MS) this.recheck = true;
+    if (this.recheck) this.rechecked = Date.now();
     for (const name of names) {
       const id = name.endsWith(".jsonl") ? name.slice(0, -6) : "";
       if (!id || this.known.has(id) || (this.old.has(id) && !this.recheck)) continue;
@@ -174,7 +192,7 @@ export class AgentWatcher {
   private add(id: string, start: Start, session: string, call: string): void {
     const child: Child = {
       id, start, session, call, parent: this.options.calls.publicId(session, call), since: start.ts > this.since ? start.ts : this.since, begun: start.ts,
-      tail: new EventTail(join(this.options.sessionDir, `${id}.jsonl`)), tokens: 0, toolUses: 0, claimed: false, ended: false,
+      tail: new EventTail(join(this.options.sessionDir, `${id}.jsonl`)), tokens: 0, toolUses: 0, usage: anthropicUsage({ input: 0, output: 0, cache_read: 0, cache_write: 0 }), claimed: false, ended: false,
     };
     this.known.add(id);
     this.children.set(id, child);
@@ -212,6 +230,7 @@ export class AgentWatcher {
     const { payload } = event;
     const call = modelCall(event);
     child.model = call.model;
+    child.usage = anthropicUsage(call.usage);
     this.count(child, call);
     for (const part of Array.isArray(payload.parts) ? payload.parts : []) {
       if (!["text", "thinking", "tool_use"].includes(part?.type)) continue;
@@ -229,8 +248,7 @@ export class AgentWatcher {
     const call = String(payload.call_id ?? "");
     const record = this.options.calls.last(child.id, call, "message");
     const text = String(payload.shown ?? payload.output ?? "");
-    const failed = Number(payload.exit_code ?? 0) !== 0;
-    const { content, value } = toolResult(record, text, failed);
+    const { content, value, failed } = toolResult(record, text, Number(payload.exit_code ?? 0) !== 0);
     if (record?.agent) this.claim(record.agent.agentId);
     this.message(child, {
       type: "user", isSynthetic: true, tool_use_result: value,
@@ -258,15 +276,17 @@ export function usageEvents(call: ModelCall) {
   ];
 }
 /** A tool result for the transcript (`content`) and for the caller (`value`), from what the call's own server returned where that is known. */
-export function toolResult(record: { result?: { content?: unknown; structuredContent?: unknown }; agent?: AgentOutput; replaced?: { value: unknown } } | undefined, text: string, failed: boolean): { content: any; value: unknown } {
-  if (failed) return { content: text, value: `Error: ${text}` };
-  if (record?.replaced) return { content: text, value: record.replaced.value };
+export function toolResult(record: { result?: { content?: unknown; structuredContent?: unknown }; agent?: AgentOutput; replaced?: { value: unknown } } | undefined, text: string, exited: boolean): { content: any; value: unknown; failed: boolean } {
+  // A sub-agent whose report arrived has answered its call, whatever stopped it afterwards.
+  const failed = exited && !record?.agent?.handedBack;
+  if (failed) return { content: text, value: `Error: ${text}`, failed };
+  if (record?.replaced) return { content: text, value: record.replaced.value, failed };
   if (record?.agent) {
-    const { handedBack: _handedBack, ...output } = record.agent;
-    return { content: output.content, value: output };
+    const output = publicAgentOutput(record.agent);
+    return { content: output.content, value: output, failed };
   }
-  if (record?.result) return { content: record.result.content ?? text, value: record.result.structuredContent ?? record.result.content ?? text };
-  return { content: text, value: text };
+  if (record?.result) return { content: record.result.content ?? text, value: record.result.structuredContent ?? record.result.content ?? text, failed };
+  return { content: text, value: text, failed };
 }
 function taskStatus(status: string): "completed" | "stopped" | "failed" {
   if (status === "done") return "completed";

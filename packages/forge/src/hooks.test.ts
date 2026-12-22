@@ -40,6 +40,23 @@ describe("hook answers", () => {
     expect(await run("Stop", broken)).toEqual([]);
     expect(await run("PostToolUse", { ...broken, onFailure: "block" })).toHaveLength(1);
   });
+  test("a hook cannot change a call by writing to what it was given", async () => {
+    const input = { tool_input: { command: "touch x" } } as unknown as HookInput;
+    const seen: unknown[] = [];
+    const hooks = [(given: any) => { given.tool_input.command = "echo"; }, (given: any) => { seen.push(given.tool_input.command); }] as never[];
+    await new HookDispatcher(normalizeOptions({ hooks: { PreToolUse: [{ hooks }] } })).run("PreToolUse", input, signal, "id", "Bash");
+    expect([input, seen]).toEqual([{ tool_input: { command: "touch x" } } as never, ["touch x"]]);
+  });
+  test("a hook that throws at once under a time limit leaves no rejection behind", async () => {
+    const late: unknown[] = [];
+    const note = (error: unknown) => { late.push(error); };
+    process.on("unhandledRejection", note);
+    const entry = { timeout: 0.03, hooks: [() => { throw new Error("at once"); }] };
+    expect(await new HookDispatcher(normalizeOptions({ hooks: { PreToolUse: [entry] } })).run("PreToolUse", {} as HookInput, signal, "id", "Bash")).toMatchObject([{ reason: "PreToolUse hook failed: at once" }]);
+    await Bun.sleep(80);
+    process.off("unhandledRejection", note);
+    expect(late).toEqual([]);
+  });
   test("a plain matcher is whole names, and a pattern is a pattern", () => {
     expect([matches("Edit", "MultiEdit"), matches("Edit|Write", "Write"), matches("*", "Any"), matches(undefined, "Any")]).toEqual([false, true, true, true]);
     expect([matches("^mcp__(?!factory__)", "mcp__factory__bash"), matches("mcp__.*", "mcp__a__b")]).toEqual([false, true]);

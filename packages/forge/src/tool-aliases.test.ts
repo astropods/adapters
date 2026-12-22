@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ToolNames, forgeAgents, forgeToolConfiguration, shownMcp } from "./tool-aliases.js";
+import { ToolNames, forgeAgents, forgeToolConfiguration, offeredTools, shownMcp } from "./tool-aliases.js";
 
 const toolAliases = { Bash: "mcp__factory__bash", Read: "mcp__factory__read", Write: "mcp__factory__write", AgentKey: "mcp__factory__agent_key" };
 describe("what forge is told to declare", () => {
@@ -19,6 +19,22 @@ describe("what forge is told to declare", () => {
     expect(() => forgeToolConfiguration({ toolAliases: { Glob: "mcp__other__glob" } })).toThrow("reserved");
     expect(() => forgeToolConfiguration({ mcpServers: { forge_adapter: { type: "http", url: "http://localhost:1" } } })).toThrow("reserved");
     expect(() => forgeToolConfiguration({ toolAliases: { Bash: "factory_bash" } })).toThrow("mcp__<server>__<tool>");
+  });
+  test("what is disallowed whole is not offered, and forge's own Bash stays for the MCP tools behind it", () => {
+    const given = { tools: ["Glob", "Grep", "Agent"], toolAliases };
+    const config = offeredTools({ ...given, disallowedTools: ["Bash", "Grep", "mcp__factory__write", "Read(.env)", "Agent"] });
+    expect(Object.keys(config.toolAliases)).toEqual(["Glob", "Read", "AgentKey"]);
+    expect(config.tools).toEqual(["Glob", "Read", "AgentKey"]);
+    expect(offeredTools({ toolAliases, disallowedTools: ["mcp__factory"] })).toMatchObject({ toolAliases: {}, tools: ["Bash", "Agent", "AgentMessage", "Job", "Edit", "WebSearch", "CompanyMemory"] });
+    expect(offeredTools({ tools: ["Bash", "Agent"], disallowedTools: ["Bash"] }).tools).toEqual(["Bash", "Agent"]);
+    expect(offeredTools({ disallowedTools: ["Bash"] })).not.toHaveProperty("tools");
+  });
+  test("a sub-agent may ask for a hosted tool of its own, unless the list is exact", () => {
+    const agents = { finder: { description: "d", prompt: "p", tools: ["Grep", "Bash(ls:*)"], disallowedTools: ["Bash(rm:*)", "Edit"] } };
+    expect(Object.keys(forgeToolConfiguration({ agents }).toolAliases)).toEqual(["Grep", "SubagentHandback"]);
+    expect(Object.keys(forgeToolConfiguration({ agents, tools: ["Agent"] }).toolAliases)).toEqual(["SubagentHandback"]);
+    // Forge has whole tools; the rules about some of a tool's calls are applied by the adapter.
+    expect(forgeAgents({ agents })!.finder).toMatchObject({ tools: ["Grep", "Bash", "SubagentHandback"], disallowedTools: ["Edit"] });
   });
   test("nativeTools take their short name unless it is taken", () => {
     expect(forgeToolConfiguration({ forge: { nativeTools: ["mcp__demo__slack", "mcp__other__bash"] } }).toolAliases).toEqual({ slack: { server: "demo", tool: "slack" }, mcp__other__bash: { server: "other", tool: "bash" } });

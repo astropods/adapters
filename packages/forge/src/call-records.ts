@@ -9,6 +9,8 @@ export type CallRecord = {
   tool: Pick<ResolvedTool, "name" | "input" | "target" | "toForge">;
   /** The MCP call this record's check covers may run once. */
   granted: boolean;
+  /** Forge is running it, so an MCP call may arrive from inside it. */
+  running: boolean;
   result?: CallToolResult;
   agent?: AgentOutput;
   /** What a PostToolUse hook put in place of the output. */
@@ -25,7 +27,7 @@ export class CallRecords {
   private readonly records = new Map<string, CallRecord>();
   private readonly owners = new Map<string, string>();
   open(session: string, call: string, tool: CallRecord["tool"]): CallRecord {
-    const record: CallRecord = { id: this.publicId(session, call), tool, granted: false, read: new Set() };
+    const record: CallRecord = { id: this.publicId(session, call), tool, granted: false, running: false, read: new Set() };
     this.records.set(key(session, call), record);
     return record;
   }

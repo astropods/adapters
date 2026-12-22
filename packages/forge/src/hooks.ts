@@ -23,10 +23,12 @@ export class HookDispatcher {
       if (TOOL_EVENTS.has(event) && !matches(entry.matcher, tool ?? "")) continue;
       for (const hook of entry.hooks) {
         try {
-          const output = await runHook(hook, input, toolUseId, signal, entry.timeout);
+          // Each gets a copy: a hook changes a call by what it answers, not by writing to what it was given.
+          const output = await runHook(hook, structuredClone(input), toolUseId, signal, entry.timeout);
           if (output) results.push(output);
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error);
+          if (signal.aborted && event !== "PreToolUse") return results;
           if (event === "PreToolUse" || entry.onFailure === "block") results.push({ decision: "block", reason: `${event} hook failed: ${reason}` });
           else logger.warn(`@astropods/adapter-forge ${event} hook failed; continuing: ${reason}`);
         }
@@ -41,11 +43,18 @@ export function matches(matcher: string | undefined, tool: string): boolean {
   if (/^[\w|]+$/.test(matcher)) return matcher.split("|").includes(tool);
   return new RegExp(matcher).test(tool);
 }
+/** A hook's answer, or an error once its time is up or the query has ended: a hook that never settles must hold neither. */
 async function runHook(hook: HookCallback, input: HookInput, toolUseId: string | undefined, signal: AbortSignal, timeoutSeconds?: number): Promise<HookJSONOutput | void> {
-  if (!timeoutSeconds || timeoutSeconds <= 0) return hook(input, toolUseId, { signal });
-  const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
-  const late = new Promise<never>((_, reject) => timeout.addEventListener("abort", () => reject(new Error(`no answer in ${timeoutSeconds} s`)), { once: true }));
-  return Promise.race([Promise.resolve(hook(input, toolUseId, { signal: AbortSignal.any([signal, timeout]) })), late]);
+  const timeout = timeoutSeconds && timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
+  const ended = timeout ? AbortSignal.any([signal, timeout]) : signal;
+  let stop = (): void => {};
+  const late = new Promise<never>((_, reject) => {
+    stop = () => reject(new Error(timeout?.aborted ? `no answer in ${timeoutSeconds} s` : "the query ended"));
+    if (ended.aborted) stop();
+    else ended.addEventListener("abort", stop, { once: true });
+  });
+  try { return await Promise.race([(async () => hook(input, toolUseId, { signal: ended }))(), late]); }
+  finally { ended.removeEventListener("abort", stop); }
 }
 const synchronous = (outputs: HookJSONOutput[]): SyncHookJSONOutput[] => outputs.filter((output): output is SyncHookJSONOutput => !("async" in output));
 export type PreToolDecision = {

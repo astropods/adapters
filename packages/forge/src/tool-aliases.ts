@@ -1,4 +1,4 @@
-import { claudeToolName, forgeInput, normalizeInput } from "./mapping/tools.js";
+import { claudeToolName, forgeInput, normalizeInput, toolRuleMatches } from "./mapping/tools.js";
 import type { Options } from "./types/options.js";
 
 /** Private bridge server for built-ins that forge does not implement. */
@@ -14,6 +14,23 @@ export type ForgeToolConfiguration = {
   mcpDescriptions: true;
 };
 
+/** What forge is told to offer: everything configured but what `disallowedTools` names whole, which the SDK does not show the model either. */
+export function offeredTools(options: Options): ForgeToolConfiguration {
+  const config = forgeToolConfiguration(options);
+  const names = new ToolNames(options);
+  const off = (options.disallowedTools ?? []).filter((rule) => !rule.includes("(")).map((rule) => names.rule(rule));
+  const dropped = (name: string): boolean => {
+    const alias = Object.hasOwn(config.toolAliases, name) ? config.toolAliases[name] : undefined;
+    // Forge's own Bash is also the way to every MCP tool with no alias, so it stays, and each command is refused where calls are decided.
+    if (!alias && name === "Bash") return false;
+    return off.some((rule) => toolRuleMatches(rule, alias ? publicToolName(alias.server, alias.tool) : name, {}, "deny"));
+  };
+  const listed = config.tools ?? (Object.keys(config.toolAliases).some(dropped) ? [...FORGE_BUILT_IN_TOOLS, ...Object.keys(config.toolAliases)] : undefined);
+  return {
+    ...config, toolAliases: Object.fromEntries(Object.entries(config.toolAliases).filter(([name]) => !dropped(name))),
+    ...(listed ? { tools: [...new Set(listed)].filter((name) => !dropped(name) || (name === "Bash" && !config.tools)) } : {}),
+  };
+}
 /** Config for A1. A present tools array is an exact built-in allow-list, not a hint. */
 export function forgeToolConfiguration(options: Options): ForgeToolConfiguration {
   if (options.mcpServers?.[ADAPTER_TOOL_SERVER]) {
@@ -30,7 +47,8 @@ export function forgeToolConfiguration(options: Options): ForgeToolConfiguration
     }
     toolAliases[name] = { server, tool };
   };
-  const requested = new Set(Array.isArray(options.tools) ? options.tools : []);
+  // With no exact list, a sub-agent may ask for one of these by itself.
+  const requested = new Set(Array.isArray(options.tools) ? options.tools : Object.values(options.agents ?? {}).flatMap((agent) => agent.tools ?? []).map(bareName));
   for (const name of RESERVED_ADAPTER_TOOLS) {
     const target = name === "StructuredOutput" ? "mcp__structured_output__StructuredOutput" : `mcp__${ADAPTER_TOOL_SERVER}__${name}`;
     const explicit = options.toolAliases?.[name];
@@ -116,11 +134,14 @@ export function shownMcp(name: string, input: Record<string, unknown>): McpMeta 
 function routeCommand(server: string, tool: string, args: Record<string, unknown>): string {
   return `forge mcp call ${server} ${tool} '${JSON.stringify(args).replaceAll("'", `'\\''`)}'`;
 }
+const bareName = (rule: string): string => rule.split("(", 1)[0];
 /** A child definition for forge: no model, since a child runs on its parent's, tools under the names forge declares them by, and its skills in its prompt. */
 export function forgeAgents(options: Options, skillText: (name: string) => string = () => ""): Record<string, Record<string, unknown>> | undefined {
   if (!options.agents) return undefined;
   const { toolAliases } = forgeToolConfiguration(options);
-  const declared = (name: string): string => Object.entries(toolAliases).find(([, a]) => publicToolName(a.server, a.tool) === name || `mcp__${a.server}__${a.tool}` === name)?.[0] ?? name;
+  const declared = (rule: string): string => ((name) => Object.entries(toolAliases).find(([, a]) => publicToolName(a.server, a.tool) === name || `mcp__${a.server}__${a.tool}` === name)?.[0] ?? name)(bareName(rule));
+  // Forge knows whole tools. A rule about some of a tool's calls is applied where calls are decided.
+  const whole = (rules: string[] = []): string[] => rules.filter((rule) => !rule.includes("("));
   return Object.fromEntries(Object.entries(options.agents).map(([name, definition]) => {
     const { description, prompt, effort, tools, disallowedTools, maxTurns, skills } = definition;
     return [name, {
@@ -130,7 +151,7 @@ export function forgeAgents(options: Options, skillText: (name: string) => strin
       ...(maxTurns !== undefined ? { maxTurns } : {}),
       // A definition with no list inherits every tool, as in the SDK.
       ...(tools ? { tools: [...new Set([...tools.map(declared), "SubagentHandback"])] } : {}),
-      ...(disallowedTools?.length ? { disallowedTools: disallowedTools.map(declared) } : {}),
+      ...(whole(disallowedTools).length ? { disallowedTools: whole(disallowedTools).map(declared) } : {}),
     }];
   }));
 }

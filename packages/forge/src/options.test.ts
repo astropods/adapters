@@ -57,6 +57,11 @@ describe("environment", () => {
     delete process.env.FORGE_APPROVAL;
   });
 });
+test("a deny rule that could never apply is refused, not ignored", () => {
+  expect(() => normalizeOptions({ disallowedTools: ["WebSearch(secrets)"] })).toThrow("would never apply");
+  expect(() => normalizeOptions({ agents: { a: { description: "d", prompt: "p", disallowedTools: ["Job(x)"] } } })).toThrow("would never apply");
+  expect(normalizeOptions({ disallowedTools: ["WebSearch", "Bash(rm:*)", "Read(.env)", "Agent(a)", "WebFetch(domain:x)"] }).disallowedTools).toHaveLength(5);
+});
 describe("binary", () => {
   test("explicit path wins and is absolute", () => {
     const previous = process.env.FORGE_BIN;

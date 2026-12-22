@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { CallRecord, CallRecords } from "./call-records.js";
 import { HookDispatcher, contexts, preToolDecision, retryRequested, stopDecision, stopReason, updatedToolOutput } from "./hooks.js";
-import type { AgentOutput } from "./mapping/agent-watcher.js";
+import { publicAgentOutput, type AgentOutput } from "./mapping/agent-watcher.js";
 import { objectInput } from "./mapping/tools.js";
 import type { NormalizedOptions } from "./options.js";
 import { decideTool } from "./permissions.js";
@@ -12,14 +12,15 @@ import type { HookInput } from "./types/sdk.js";
 export const FORGE_HOOK_EVENTS = ["PreToolUse", "PermissionDenied", "PostToolUse", "PostToolBatch", "Stop", "PreCompact", "SessionStart"] as const;
 type Reply = Record<string, unknown>;
 type Request = Record<string, unknown>;
-type Agent = { id: string; type?: string };
+type Agent = { id: string; type?: string; limits?: string };
 export type DecisionHost = {
   rootSession(): string;
   transcriptPath(): string;
   /** Whether the MCP server marks this tool as read-only. */
   readOnly(server: string, tool: string): boolean | undefined;
   /** The result of an Agent call, once its sub-agent has reported. */
-  agentOutput(session: string, call: string, text: string): Promise<AgentOutput | undefined>;
+  agentOutput(session: string, call: string, text: string, input: Record<string, unknown>): Promise<AgentOutput | undefined>;
+  /** `record` is the same object for one call, however often it is refused; an id may come again on a later one. */
   denied(record: Pick<CallRecord, "id" | "tool">): void;
   compacted(tokens: { trigger: "auto" | "manual"; pre_tokens: number; post_tokens?: number; duration_ms?: number }): void;
   /** What to tell a model that finished without the answer it owes, while it may still try. */
@@ -72,8 +73,10 @@ export class Decisions {
       known.granted = false;
       return { allow: true, input: args };
     }
-    // One `forge mcp call` inside a longer shell command: forge's own check saw only the shell line.
-    const record = { id: known?.id ?? this.calls.publicId(session, call), tool: { name, input: args, target: { server, tool }, toForge: (input: Record<string, unknown>) => input } };
+    // One `forge mcp call` inside a longer shell command: forge's own check saw only the shell line. The headers that say which session
+    // it is from are that shell's to write, so they have to name a command that session is running.
+    if (!known?.running || !(known.tool.target || known.tool.name === "Bash")) return { allow: false, reason: `${name} was not run: no command of this session is making that call` };
+    const record = { id: known.id, tool: { name, input: args, target: { server, tool }, toForge: (input: Record<string, unknown>) => input } };
     const checked = await this.check(record, this.agents.get(session) ?? (session === this.host.rootSession() ? undefined : { id: session }), AbortSignal.any([this.signal, signal]));
     if (checked.stop !== undefined) this.stops.set(session, checked.stop);
     const refusal = checked.stop ?? checked.deny;
@@ -91,6 +94,7 @@ export class Decisions {
     if (checked.deny !== undefined) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: checked.deny, ...context } };
     record.tool = { ...tool, input: checked.input };
     record.granted = tool.target !== undefined;
+    record.running = true;
     const changed = !isDeepStrictEqual(checked.input, tool.input);
     return { hookSpecificOutput: { hookEventName: "PreToolUse", ...(checked.allow ? { permissionDecision: "allow" } : {}), ...(changed ? { updatedInput: tool.toForge(checked.input) } : {}), ...context } };
   }
@@ -102,7 +106,7 @@ export class Decisions {
     const context = hook.additionalContext;
     if (hook.stop !== undefined) return { stop: hook.stop, input: tool.input, context };
     if (hook.block) return { deny: hook.reason ?? "Blocked by a PreToolUse hook", byHook: true, input: tool.input, context };
-    const input = hook.updatedInput ?? tool.input;
+    const input = hook.updatedInput ? asSent(hook.updatedInput) : tool.input;
     const { target } = tool;
     const decided = await decideTool(this.options, this.names, {
       tool: { name: tool.name, input, target }, toolUseId: id, agent, signal,
@@ -110,16 +114,17 @@ export class Decisions {
       readOnlyHint: target ? this.host.readOnly(target.server, target.tool) : undefined,
     });
     if (decided && !decided.allow) {
-      this.host.denied({ id, tool: { ...tool, input } });
+      record.tool = { ...tool, input };
+      this.host.denied(record);
       if (decided.interrupt) this.host.interrupt();
       return { deny: decided.reason ?? "Permission denied", input, context };
     }
-    return { allow: decided?.allow === true, input: decided?.updatedInput ?? input, context };
+    return { allow: decided?.allow === true, input: decided?.updatedInput ? asSent(decided.updatedInput) : input, context };
   }
   /** Forge's gate said no: the rule judge in `auto`, or an ask that came back refused in the modes that ask. */
   private async permissionDenied(request: Request, session: string, agent: Agent | undefined, signal: AbortSignal): Promise<Reply> {
     const record = this.recordOf(request, session);
-    record.granted = false;
+    record.granted = record.running = false;
     this.host.denied(record);
     if (this.options.permissionMode !== "auto") return {};
     const { id, tool } = record;
@@ -129,18 +134,20 @@ export class Decisions {
   }
   private async postToolUse(request: Request, session: string, agent: Agent | undefined, signal: AbortSignal): Promise<Reply> {
     const record = this.recordOf(request, session);
-    record.granted = false;
+    record.granted = record.running = false;
     const { id, tool } = record;
     const text = String(request.tool_response ?? request.output ?? "");
     const exit = Number(request.exit_code ?? 0);
-    const event = exit === 0 ? "PostToolUse" : "PostToolUseFailure";
-    if (tool.name === "Agent" && exit === 0) record.agent = await this.host.agentOutput(session, String(request.tool_use_id), text);
+    if (tool.name === "Agent" && exit !== -1) record.agent = await this.host.agentOutput(session, String(request.tool_use_id), text, tool.input);
+    // A sub-agent that handed its report over did its work, whatever limit it met afterwards.
+    const done = exit === 0 || record.agent?.handedBack === true;
+    const event = done ? "PostToolUse" : "PostToolUseFailure";
     const outputs = await this.hooks.run(event, this.input(event, agent, {
       tool_name: tool.name, tool_input: tool.input, tool_use_id: id, duration_ms: Number(request.duration_ms ?? 0),
-      ...(exit === 0 ? { tool_response: responseOf(record, text) } : { error: text, is_interrupt: exit === -1 }),
+      ...(done ? { tool_response: responseOf(record, text) } : { error: text, is_interrupt: exit === -1 }),
     }), signal, id, tool.name);
     this.holdStop(session, stopReason(outputs));
-    const replaced = exit === 0 ? updatedToolOutput(outputs) : undefined;
+    const replaced = done ? updatedToolOutput(outputs) : undefined;
     if (replaced) record.replaced = replaced;
     const context = [...contexts(outputs), ...outputs.flatMap((output) => !("async" in output) && output.decision === "block" && output.reason ? [output.reason] : [])].join("\n");
     const output = replaced ? modelText(tool.name, replaced.value) : record.agent?.handedBack ? agentText(record.agent) : undefined;
@@ -197,7 +204,10 @@ export class Decisions {
   private holdStop(session: string, reason: string | undefined): void { if (reason !== undefined && !this.stops.has(session)) this.stops.set(session, reason); }
   private agentOf(request: Request, session: string): Agent | undefined {
     if (typeof request.agent_id !== "string" || !request.agent_id) return undefined;
-    const agent = { id: request.agent_id, ...(typeof request.agent_type === "string" ? { type: request.agent_type } : {}) };
+    const agent = {
+      id: request.agent_id, ...(typeof request.agent_type === "string" ? { type: request.agent_type } : {}),
+      ...(typeof request.agent_limits === "string" && request.agent_limits ? { limits: request.agent_limits } : {}),
+    };
     this.agents.set(session, agent);
     return agent;
   }
@@ -214,9 +224,10 @@ function responseOf(record: CallRecord, text: string): unknown {
   if (record.agent) return publicAgentOutput(record.agent);
   return record.result?.structuredContent ?? record.result?.content ?? text;
 }
-export function publicAgentOutput({ handedBack: _handedBack, ...output }: AgentOutput): Omit<AgentOutput, "handedBack"> { return output; }
 /** The parent's model reads the report its sub-agent handed over, not the line the sub-agent happened to end on. */
-function agentText(output: AgentOutput): string { return `${output.content.map((block) => block.text).join("\n")}\n\n[agent ${output.agentId}]`; }
+function agentText(output: AgentOutput): string { return `${output.content.map((block) => block.text).join("\n")}\n\n[agent ${output.agentId}${output.endedBy ? `, which then stopped: ${output.endedBy}` : ""}]`; }
+/** An input as it reaches the tool, which is as JSON: a key whose value is `undefined` is not in it. */
+function asSent(input: Record<string, unknown>): Record<string, unknown> { return JSON.parse(JSON.stringify(input)) as Record<string, unknown>; }
 /** A replaced output as the text the model reads. */
 export function modelText(tool: string, value: unknown): string {
   if (typeof value === "string") return value;

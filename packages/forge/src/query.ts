@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { logger } from "@astropods/adapter-core";
+import type { DocumentBlockParam as DocumentBlock } from "@anthropic-ai/sdk/resources/messages/messages.js";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -90,7 +92,7 @@ export class ForgeQuery implements Query {
       rootSession: () => this.client?.sessionId ?? "",
       transcriptPath: () => this.transcriptPath(),
       readOnly: (server, tool) => this.bridge.backends.get(server)?.tools.find((entry) => entry.name === tool)?.annotations?.readOnlyHint,
-      agentOutput: async (session, call, text) => this.agents?.output(session, call, text),
+      agentOutput: async (session, call, text, input) => this.agents?.output(session, call, text, input),
       denied: (record) => this.assembler.deny(record),
       compacted: (tokens) => this.emit(compactBoundary(this.client?.sessionId ?? "", tokens)),
       owedAnswer: () => this.turn?.overBudget ? undefined : this.structured.reminder(),
@@ -278,20 +280,22 @@ export class ForgeQuery implements Query {
     const text = promptText(message);
     this.telemetry.begin(text);
     const outputs = await this.hooks.run("UserPromptSubmit", this.hookInput("UserPromptSubmit", { prompt: text }), this.work.signal);
+    if (this.closing) return;
     const blocked = stopReason(outputs) ?? (outputs.find((output) => !("async" in output) && output.decision === "block") as { reason?: string } | undefined);
     if (blocked !== undefined) {
       const reason = typeof blocked === "string" ? blocked : blocked.reason ?? "a UserPromptSubmit hook blocked it";
       return this.emit(this.assembler.result({ prompt: { stopReason: "end_turn", _meta: { forge: { status: "error", terminal_reason: "hook_stopped" } } }, startedAt, apiMs: 0, errors: [`The prompt was not sent: ${reason}`] }));
     }
+    this.transcripts?.append({ ...message, uuid: message.uuid ?? randomUUID(), session_id: this.client!.sessionId! });
     const additions = [...contexts(outputs), ...(this.options.outputFormat ? [STRUCTURED_OUTPUT_PROMPT] : [])].join("\n\n");
     let prompt: AcpPromptResult = { stopReason: "cancelled", _meta: { forge: { status: "cancelled" } } };
     let apiError: Error | undefined;
     if (!turn.interrupted) {
       try { prompt = await this.client!.prompt(acpPrompt(message, additions)); }
       catch (error) {
-        // Forge answers a failed turn and stays usable. Anything else means it is gone.
+        // Forge answers a turn that failed, or a prompt it cannot take, and stays usable. Anything else means it is gone.
         const code = (error as { code?: number }).code;
-        if (code !== -32603 || this.client!.process.exitCode !== null) throw error;
+        if ((code !== -32603 && code !== -32602) || this.client!.process.exitCode !== null) throw error;
         apiError = error as Error;
         prompt = { stopReason: "end_turn", _meta: { forge: { status: "error" } } };
       }
@@ -434,11 +438,11 @@ export class ForgeQuery implements Query {
     if (client) {
       const { exited } = client.peer;
       await client.shutdown();
-      await Promise.race([exited, delay(5_000)]);
+      await Promise.race([exited, delay(5_000, undefined, { ref: false })]);
       for (const signal of ["SIGTERM", "SIGKILL"] as const) {
         if (client.process.exitCode !== null || client.process.signalCode !== null) break;
         terminate(client.process, signal);
-        await Promise.race([exited, delay(1_000)]);
+        await Promise.race([exited, delay(1_000, undefined, { ref: false })]);
       }
       await this.updates;
     }
@@ -458,6 +462,14 @@ function userPrompt(text: string): SDKUserMessage {
 function promptText({ message: { content } }: SDKUserMessage): string {
   return typeof content === "string" ? content : content.map((block) => "text" in block ? block.text : "").join("");
 }
+/** Forge reads text and images. A document that is neither is named, so the model can say it did not get it. */
+function documentText({ title, source }: DocumentBlock): string {
+  const name = title ? `Document ${JSON.stringify(title)}` : "Document";
+  if (source.type === "text") return `${name}:\n${source.data}`;
+  if (source.type === "content" && typeof source.content === "string") return `${name}:\n${source.content}`;
+  logger.warn(`@astropods/adapter-forge cannot send a ${source.type} document to forge; the model is told it is missing`);
+  return `[${name} was attached and cannot be read here]`;
+}
 function acpPrompt({ message: { content } }: SDKUserMessage, appended: string): AcpContentBlock[] {
   const blocks: AcpContentBlock[] = [];
   if (typeof content === "string") blocks.push({ type: "text", text: content });
@@ -466,6 +478,7 @@ function acpPrompt({ message: { content } }: SDKUserMessage, appended: string): 
     else if (block.type === "image" && block.source.type === "base64") blocks.push({ type: "image", data: block.source.data, mimeType: block.source.media_type });
     else if (block.type === "image" && block.source.type === "url") blocks.push({ type: "resource_link", uri: block.source.url, mimeType: "image/*" });
     else if ((block as { type: string }).type === "resource_link") blocks.push(block as unknown as AcpContentBlock);
+    else if (block.type === "document") blocks.push({ type: "text", text: documentText(block) });
   }
   if (appended) blocks.push({ type: "text", text: appended });
   return blocks.length ? blocks : [{ type: "text", text: "" }];

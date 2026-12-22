@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { cp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -96,6 +96,54 @@ describe("ending", () => {
   });
 });
 describe("control", () => {
+  test("a run the judge keeps refusing ends as an error, not as an answer", async () => {
+    const schemaed = { outputFormat: { type: "json_schema" as const, schema } };
+    for (const options of [{}, schemaed]) {
+      expect(resultOf(await play(await make(turns([{ text: "stopped after three denials", status: "denied" }])), options))).toMatchObject({ subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_tools", errors: [expect.stringContaining("denied")] });
+    }
+  });
+  test("an abort ends the query while a hook of the run's start or end never answers", async () => {
+    for (const event of ["UserPromptSubmit", "SessionEnd", "SessionStart"] as const) {
+      const controller = new AbortController();
+      const reached = Promise.withResolvers<void>();
+      const reading = play(await make("text"), { abortController: controller, hooks: { [event]: on(() => { reached.resolve(); return new Promise<void>(() => {}); }) } });
+      await reached.promise;
+      controller.abort();
+      expect(await Promise.race([reading.then(() => "ended", (error) => error.constructor.name), Bun.sleep(3_000).then(() => "stuck")])).toBe("AbortError");
+    }
+  });
+  test("a call cancelled before it began still has its tool_use before its result", async () => {
+    const w = await make(turns([{ text: "on it", calls: [bash("c1", "deploy"), bash("c2", "never asked")] }]));
+    const messages: SDKMessage[] = [];
+    const q = query({ prompt: "hello", options: w.options({ permissionMode: "auto", hooks: { PreToolUse: on(async () => { void q.interrupt(); await Bun.sleep(50); }) } }) });
+    for await (const message of q) messages.push(message);
+    const asked = toolUses(messages).map((block) => block.id);
+    expect(asked[0]).toBe("c1");
+    expect(toolUses(messages)[0]).toMatchObject({ name: "Bash", input: { command: "deploy" } });
+    for (const result of toolResults(messages)) expect(asked).toContain(result.message.content[0].tool_use_id);
+    expect(messages.findIndex((message) => message.type === "assistant" && JSON.stringify(message).includes('"c1"'))).toBeLessThan(messages.findIndex((message) => message.type === "user"));
+  });
+  test("a prompt forge cannot take fails its own turn, and a document is read or said to be missing", async () => {
+    const w = await make("multi-turn");
+    const image = { type: "image", source: { type: "base64", media_type: "image/bmp", data: "AA==" } };
+    const documents = [{ type: "document", title: "notes", source: { type: "text", media_type: "text/plain", data: "remember the milk" } }, { type: "document", title: "scan", source: { type: "base64", media_type: "application/pdf", data: "AA==" } }];
+    const say = (content: unknown): SDKUserMessage => ({ type: "user", message: { role: "user", content: content as never }, parent_tool_use_id: null });
+    const messages = await play(w, {}, (async function* () { yield say([image]); yield say(documents); })());
+    expect(messages.filter((message) => message.type === "result").map((message: any) => message.subtype)).toEqual(["error_during_execution", "success"]);
+    const sent = JSON.stringify((await w.log()).filter((entry) => entry.kind === "prompt").at(-1));
+    expect(sent).toContain("remember the milk");
+    expect(sent).toContain("\\\"scan\\\" was attached and cannot be read here");
+  });
+  test("queries that run at once can share an in-process server, and either may end first", async () => {
+    let calls = 0;
+    const demo = createSdkMcpServer({ name: "demo", tools: [tool("echo", "echo", {}, async () => { calls++; return { content: [{ type: "text", text: "hi" }] }; })] });
+    const options = { mcpServers: { demo }, permissionMode: "bypassPermissions" as const, allowDangerouslySkipPermissions: true };
+    const w = await make(turns([{ calls: [mcpCall("c1", "demo", "echo", {})] }, { text: "done" }]));
+    const all = await Promise.all([play(w, options), play(w, options), play(w, options)]);
+    all.push(await play(w, options));
+    expect(all.map((messages) => [(messages[0] as any).mcp_servers[0].status, toolResults(messages)[0].tool_use_result])).toEqual(Array(4).fill(["connected", [{ type: "text", text: "hi" }]]));
+    expect(calls).toBe(4);
+  });
   test("interrupt ends the turn and keeps the conversation, and the caller's controller", async () => {
     const w = await make("interrupt");
     const controller = new AbortController();
@@ -206,7 +254,8 @@ describe("sessions", () => {
     await play(w, { ...first, env: { CLAUDE_CONFIG_DIR: home } });
     const project = join(home, "projects", readdirSync(join(home, "projects"))[0]);
     const lines = readFileSync(join(project, `${first.sessionId}.jsonl`), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    expect(lines.map((line) => line.type)).toEqual(["system", "assistant", "user", "assistant", "system"]);
+    expect(lines.map((line) => line.type)).toEqual(["system", "user", "assistant", "user", "assistant", "system"]);
+    expect(lines[1]).toMatchObject({ message: { content: "hello" } });
     expect(lines.slice(1).map((line) => line.parentUuid)).toEqual(lines.slice(0, -1).map((line) => line.uuid));
     await cp(home, join(w.root, "claude-b"), { recursive: true });
     const id = "22222222-2222-4222-8222-222222222222";
@@ -223,6 +272,16 @@ describe("sessions", () => {
     expect((await play(w, { env, persistSession: true, resume: id }))[0]).toMatchObject({ session_id: id });
     await expect(play(w, { env, persistSession: true, resume: "99999999-9999-4999-8999-999999999999" })).rejects.toThrow("Cannot resume session");
     await expect(play(w, { resume: id, sessionId: id })).rejects.toThrow("requires options.forkSession");
+  });
+  test("continue finds the folder's newest session, by whatever path the folder is named", async () => {
+    const w = await make("multi-turn");
+    const link = `${w.root}-link`;
+    symlinkSync(w.root, link);
+    try {
+      const forge = { sessionDir: join(w.root, "sessions") };
+      const first = await play(w, { persistSession: true, forge });
+      expect((await play(w, { persistSession: true, forge, continue: true, cwd: link }))[0]).toMatchObject({ session_id: (first[0] as any).session_id });
+    } finally { rmSync(link); }
   });
   test("persistSession false writes nothing outside its own folder", async () => {
     const w = await make("text");

@@ -19,6 +19,8 @@ const WARNED = [
   "debug",
   "debugFile",
 ] as const;
+/** Tools with nothing in their input that a rule in brackets could be about. */
+const WHOLE_TOOLS = new Set(["AgentMessage", "Job", "WebSearch", "CompanyMemory", "StructuredOutput", "SubagentHandback"]);
 const warned = new Set<string>();
 const FORGE_MODES: Record<PermissionMode, string> = {
   default: "strict",
@@ -58,6 +60,9 @@ export function normalizeOptions(input: Options = {}): NormalizedOptions {
   if (input.mcpServers?.structured_output) throw new Error("mcpServers.structured_output is reserved for adapter-owned structured output");
   if (input.outputFormat && input.outputFormat.type !== "json_schema") {
     throw new Error("Only outputFormat.type: 'json_schema' is supported");
+  }
+  for (const rule of [input.disallowedTools, ...Object.values(input.agents ?? {}).map((agent) => agent.disallowedTools)].flatMap((rules) => rules ?? [])) {
+    if (WHOLE_TOOLS.has(rule.split("(", 1)[0]) && rule.includes("(")) throw new Error(`disallowedTools ${JSON.stringify(rule)} would never apply: that tool can only be disallowed as a whole`);
   }
   const cwd = input.cwd ?? process.cwd();
   if (!cwd.startsWith("/")) throw new Error(`options.cwd must be absolute; got ${JSON.stringify(cwd)}`);

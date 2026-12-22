@@ -10,10 +10,14 @@ export function resultSubtype(
   if (budgetExceeded) return "error_max_budget_usd";
   const status = prompt._meta?.forge?.status;
   if (status === "max_turns" || prompt.stopReason === "max_turn_requests") return "error_max_turns";
-  if (["stuck", "budget", "approval_pending", "cancelled", "interrupted", "error"].includes(status ?? "") || prompt.stopReason === "cancelled") {
+  if (["stuck", "budget", "denied", "approval_pending", "cancelled", "interrupted", "error"].includes(status ?? "") || prompt.stopReason === "cancelled") {
     return "error_during_execution";
   }
   return "success";
+}
+function stoppedWith(prompt: AcpPromptResult): string {
+  const status = prompt._meta?.forge?.status ?? prompt.stopReason;
+  return status === "denied" ? "forge ended the turn: too many calls in a row were denied" : `forge stopped with ${status}`;
 }
 export function emptyUsage(): NonNullableUsage {
   return {
@@ -106,6 +110,6 @@ export function buildResult(params: {
   return {
     ...base,
     subtype,
-    errors: params.errors?.length ? params.errors : params.unanswered !== undefined && ended === "success" ? [params.unanswered] : [`forge stopped with ${params.prompt._meta?.forge?.status ?? params.prompt.stopReason}`],
+    errors: params.errors?.length ? params.errors : params.unanswered !== undefined && ended === "success" ? [params.unanswered] : [stoppedWith(params.prompt)],
   };
 }

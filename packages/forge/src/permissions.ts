@@ -17,7 +17,7 @@ export type ToolRequest = {
   tool: Pick<ResolvedTool, "name" | "input" | "target">;
   toolUseId: string;
   /** The sub-agent the call is from; undefined for the root. */
-  agent?: { id: string; type?: string };
+  agent?: { id: string; type?: string; limits?: string };
   hook?: "allow" | "ask";
   readOnlyHint?: boolean;
   signal: AbortSignal;
@@ -34,28 +34,41 @@ function needsNone(options: NormalizedOptions, tool: ToolRequest["tool"]): boole
  */
 export async function decideTool(options: NormalizedOptions, names: ToolNames, request: ToolRequest): Promise<PermissionDecision | undefined> {
   const { tool, agent, signal } = request;
-  const covered = (rules: string[] | undefined, kind: "allow" | "deny") => matchesAnyRule(rules?.map((rule) => names.rule(rule)), tool.name, tool.input, kind);
+  const covered = (rules: string[] | undefined, kind: "allow" | "deny") => matchesAnyRule(rules?.map((rule) => names.rule(rule)), tool.name, tool.input, kind, options.cwd);
   const refused = outsideAgent(options, tool.name, agent, covered);
   if (refused) return { allow: false, reason: refused };
   if (covered(options.disallowedTools, "deny")) return { allow: false, reason: `Tool ${tool.name} is disallowed by disallowedTools` };
+  const ask = () => askCanUseTool(options, tool.name, tool.input, { toolUseID: request.toolUseId, signal, ...(agent ? { agentID: agent.id } : {}), title: tool.target ? `Run ${tool.target.tool} on MCP server ${tool.target.server}` : `Run ${tool.name}` });
+  // A hook that wants a person asked is heard before any rule or mode that would let the call through.
+  if (request.hook === "ask") return ask();
   if (request.hook === "allow" || covered(options.allowedTools, "allow") || needsNone(options, tool)) return { allow: true };
   if (options.permissionMode === "bypassPermissions") return { allow: true };
-  const ask = () => askCanUseTool(options, tool.name, tool.input, { toolUseID: request.toolUseId, signal, ...(agent ? { agentID: agent.id } : {}), title: tool.target ? `Run ${tool.target.tool} on MCP server ${tool.target.server}` : `Run ${tool.name}` });
-  if (request.hook === "ask") return ask();
   if (options.permissionMode === "auto") return undefined;
-  if (!tool.target) return options.permissionMode === "acceptEdits" && tool.name === "Edit" && insideRoots(options, tool.input.file_path) ? { allow: true } : undefined;
+  if (!tool.target) {
+    if (options.permissionMode === "acceptEdits" && tool.name === "Edit" && insideRoots(options, tool.input.file_path)) return { allow: true };
+    return agent && mayAsk(options) && gated(options, tool) ? ask() : undefined;
+  }
   // Forge never asks about a call it hands to an MCP server, so the modes that ask are decided here.
   if (options.permissionMode === "plan") return request.readOnlyHint ? { allow: true } : { allow: false, reason: `Tool ${tool.name} is not permitted in plan mode` };
   if (options.permissionMode === "dontAsk") return { allow: false, reason: `Tool ${tool.name} is not permitted in dontAsk mode` };
   return ask();
 }
+/** A sub-agent's forge has nobody to ask, so its own gate denies what the root's would ask about. Those calls are asked about here. */
+function mayAsk(options: NormalizedOptions): boolean {
+  return (options.permissionMode === "default" || options.permissionMode === "acceptEdits") && options.canUseTool !== undefined && options.permissionPrompts !== "none";
+}
+function gated(options: NormalizedOptions, tool: ToolRequest["tool"]): boolean {
+  return tool.name === "Bash" || tool.name === "Edit" || (tool.name === "Read" && !insideRoots(options, tool.input.file_path));
+}
 function outsideAgent(options: NormalizedOptions, name: string, agent: ToolRequest["agent"], covered: (rules: string[] | undefined, kind: "allow" | "deny") => boolean): string | undefined {
   if (!agent) return name === "SubagentHandback" ? "SubagentHandback is available only inside a sub-agent" : undefined;
   if (name === "SubagentHandback") return undefined;
   if (name === "StructuredOutput") return "StructuredOutput is the main agent's final answer. Send yours with SubagentHandback";
-  const definition = agent.type && options.agents && Object.hasOwn(options.agents, agent.type) ? options.agents[agent.type] : undefined;
+  // A fork, or a sub-agent started without a type, has the tools of the named one it was started inside.
+  const type = [agent.type, agent.limits].find((name) => name !== undefined && options.agents !== undefined && Object.hasOwn(options.agents, name));
+  const definition = type === undefined ? undefined : options.agents![type];
   if (!definition) return undefined;
-  if (covered(definition.disallowedTools, "deny") || (definition.tools && !covered(definition.tools, "allow"))) return `Tool ${name} is not available to the ${agent.type} agent`;
+  if (covered(definition.disallowedTools, "deny") || (definition.tools && !covered(definition.tools, "allow"))) return `Tool ${name} is not available to the ${type} agent`;
   return undefined;
 }
 /** Forge's own ask about a tool that is not an MCP call, after its gate could not settle it. */
@@ -85,7 +98,7 @@ export async function askCanUseTool(
   const requestId = `perm_${randomUUID()}`;
   let result: PermissionResult | null;
   try {
-    result = await options.canUseTool(toolName, input, { ...context, requestId });
+    result = await options.canUseTool(toolName, structuredClone(input), { ...context, requestId });
   } catch (error) {
     return { allow: false, reason: error instanceof Error ? error.message : String(error) };
   }

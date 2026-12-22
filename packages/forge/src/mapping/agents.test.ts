@@ -44,6 +44,24 @@ describe("sub-agents", () => {
     expect(toolResults(messages).at(-1)).toMatchObject({ parent_tool_use_id: null, tool_use_result: { agentId: CHILD, content: [{ type: "text", text: "VERDICT: pass" }] }, message: { content: [{ tool_use_id: "agent_1", content: [{ type: "text", text: "VERDICT: pass" }] }] } });
     expect(messages.at(-1)!.type).toBe("result");
   });
+  test("a report handed over before a sub-agent met a limit is still its answer, and its end is told first", async () => {
+    const { options } = sandbox();
+    const w = await of(start("agent_1", { session: CHILD, replies: [{ calls: [call("hand_0", "SubagentHandback", { message: "VERDICT: pass" })] }, { text: "more" }], report: "", status: "max_turns" }));
+    const events: string[] = [];
+    const note = (name: string) => on((input) => { if (input.tool_name === "Agent") events.push(`${name} ${input.tool_response?.content[0].text ?? input.error}`); });
+    const messages = await play(w, { ...options, hooks: { PostToolUse: note("ran"), PostToolUseFailure: note("failed") } });
+    expect(events).toEqual(["ran VERDICT: pass"]);
+    expect((await w.heard()).find((text) => text.includes("VERDICT"))).toContain(`[agent ${CHILD}, which then stopped: max_turns]`);
+    const answer = messages.findIndex((message) => message.type === "user" && message.parent_tool_use_id === null);
+    expect(messages[answer]).toMatchObject({ tool_use_result: { status: "completed", prompt: "look at it", usage: { input_tokens: 100, output_tokens: 10 }, content: [{ text: "VERDICT: pass" }] }, message: { content: [{ is_error: false }] } });
+    const told = messages.findIndex((message) => (message as any).subtype === "task_notification");
+    expect(messages[told]).toMatchObject({ status: "failed" });
+    expect(told).toBeLessThan(answer);
+    // With nothing handed over, the call failed and says how.
+    const silent = await play(await of(start("agent_1", { session: CHILD, replies: [{ text: "more" }], report: "", status: "max_turns" })), options);
+    expect(toolResults(silent).at(-1)!.message.content[0]).toMatchObject({ is_error: true, content: expect.stringContaining("max_turns") });
+    expect(silent.findIndex((message) => (message as any).subtype === "task_notification")).toBeLessThan(silent.findIndex((message) => message.type === "user" && message.parent_tool_use_id === null));
+  });
   test("a finished call reports once, however long its hook takes", async () => {
     for (const wait of [0, 0, 150, 300]) {
       const { options } = sandbox();
@@ -96,6 +114,14 @@ describe("sub-agents", () => {
     const w = await of(start("agent_1", { session: CHILD, replies: [{ text: "one", usage: { input: 2_000_000 } }, { text: "two" }, { text: "three" }], report: "late", delayMs: 400 }));
     const messages = await play(w, { ...options, maxBudgetUsd: 1 });
     expect(resultOf(messages)).toMatchObject({ subtype: "error_max_budget_usd", terminal_reason: "budget_exhausted" });
+  });
+  test("a sub-agent cannot get past its tools by starting one that has no list", async () => {
+    const { ran, options } = sandbox();
+    const inner = (input: Record<string, unknown>) => call("agent_1", "Agent", { description: "d", prompt: "p", ...input }, { session: GRANDCHILD, replies: [{ calls: [bash("bash_0", "ls")] }], report: "done" });
+    for (const input of [{}, { subagent_type: "fork" }]) {
+      await play(await of(start("agent_1", { session: CHILD, replies: [{ calls: [inner(input)] }], report: "done" })), { ...options, agents: { reviewer: { ...agents.reviewer, tools: ["Agent"] } } });
+      expect(ran).toEqual([]);
+    }
   });
   test("a sub-agent uses only the tools its definition lists", async () => {
     const { ran, options } = sandbox();

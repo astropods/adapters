@@ -33,6 +33,14 @@ describe("the SDK's permission order", () => {
     expect((await ask({ permissionMode: "dontAsk", allowedTools: ["mcp__s"] }))?.allow).toBe(true);
     expect((await ask({ permissionMode: "auto" }, undefined, {}, { hook: "ask" }))?.allow).toBe(false);
   });
+  test("a hook that wants a person asked is heard before a rule or mode that would allow the call", async () => {
+    for (const options of [{ permissionMode: "bypassPermissions" as const }, { permissionMode: "auto" as const, allowedTools: ["mcp__s__t"] }]) {
+      let asked = 0;
+      const canUseTool = async () => { asked++; return { behavior: "deny" as const, message: "a person said no" }; };
+      expect(await ask({ ...options, canUseTool }, undefined, {}, { hook: "ask" })).toMatchObject({ allow: false, reason: "a person said no" });
+      expect(asked).toBe(1);
+    }
+  });
   test("plan runs a tool its server marks as read-only", async () => { expect((await ask({ permissionMode: "plan" }, undefined, {}, { readOnlyHint: true }))?.allow).toBe(true); });
   test("permissionPrompts none asks nobody", async () => {
     let called = false;
@@ -53,6 +61,21 @@ describe("the SDK's permission order", () => {
     let asked: unknown;
     await ask({ canUseTool: async (_name, _input, { agentID }) => { asked = agentID; return { behavior: "allow" }; } }, undefined, {}, { agent: { id: "child" } });
     expect(asked).toBe("child");
+  });
+  test("a sub-agent with no definition of its own is held to the one it was started inside", async () => {
+    const agents = { boss: { description: "d", prompt: "p", tools: ["mcp__s__other"] }, free: { description: "d", prompt: "p" } };
+    const may = async (agent: Record<string, string>) => (await ask({ agents, permissionMode: "bypassPermissions" }, "mcp__s__t", {}, { agent: { id: "child", ...agent } }))?.allow;
+    expect(await Promise.all([may({ limits: "boss" }), may({ type: "fork", limits: "boss" }), may({ type: "fork" }), may({}), may({ type: "free" })])).toEqual([false, false, true, true, true]);
+  });
+  test("what forge would ask about in the root is asked about for a sub-agent, when there is somebody to ask", async () => {
+    const agent = { id: "child" };
+    for (const permissionMode of ["default", "acceptEdits"] as const) {
+      expect((await ask({ permissionMode, canUseTool: yes }, "Bash", { command: "make" }, { agent }))?.allow).toBe(true);
+      expect(await ask({ permissionMode, canUseTool: yes }, "Read", { file_path: "a" }, { agent })).toBeUndefined();
+      expect(await ask({ permissionMode, canUseTool: yes }, "Agent", {}, { agent })).toBeUndefined();
+      expect(await ask({ permissionMode }, "Bash", { command: "ls" }, { agent })).toBeUndefined();
+    }
+    expect(await ask({ permissionMode: "dontAsk", canUseTool: yes }, "Bash", { command: "ls" }, { agent })).toBeUndefined();
   });
   test("a search inside the session's folders needs no permission, and one outside them does", async () => {
     const root = mkdtempSync(join(tmpdir(), "forge-roots-"));

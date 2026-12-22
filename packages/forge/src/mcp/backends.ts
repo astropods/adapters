@@ -5,16 +5,43 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { publicToolName } from "../tool-aliases.js";
 import type { McpServerConfig, McpServerStatus } from "../types/sdk.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 
 /** The longest a timer can wait, about 24 days. A tool runs until it answers or is cancelled, and the MCP client has no way to say so. */
 const NO_TIMEOUT = 2 ** 31 - 1;
+const newClient = (): Client => new Client({ name: "astropods-adapter-forge", version: "0.1.0" });
+/** An in-process server takes one connection, and a caller may give the same one to queries that run at the same time, so they share its client. */
+const shared = new WeakMap<McpServer, { client: Promise<Client>; users: number }>();
+const ending = new WeakMap<McpServer, Promise<void>>();
+function share(server: McpServer): Promise<Client> {
+  const entry = shared.get(server) ?? { client: connected(server), users: 0 };
+  shared.set(server, entry);
+  entry.users++;
+  return entry.client;
+}
+async function connected(server: McpServer): Promise<Client> {
+  await ending.get(server);
+  const client = newClient();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  return client;
+}
+async function leave(server: McpServer): Promise<void> {
+  const entry = shared.get(server);
+  if (!entry || --entry.users > 0) return;
+  shared.delete(server);
+  const end = entry.client.then((client) => client.close()).catch(() => {});
+  ending.set(server, end);
+  await end;
+}
 export class McpBackend {
-  readonly client: Client;
+  private client: Client = newClient();
+  private sharing?: McpServer;
   private _status: McpServerStatus;
   private _tools: Tool[] = [];
   constructor(readonly name: string, readonly config: McpServerConfig) {
-    this.client = new Client({ name: "astropods-adapter-forge", version: "0.1.0" });
     this._status = { name, status: "pending", config };
   }
   get status(): McpServerStatus { return { ...this._status, tools: this._tools.map((t) => ({ name: t.name, description: t.description })) }; }
@@ -22,9 +49,8 @@ export class McpBackend {
   async connect(environment: NodeJS.ProcessEnv): Promise<void> {
     try {
       if (this.config.type === "sdk") {
-        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-        await this.config.instance.connect(serverTransport);
-        await this.client.connect(clientTransport);
+        this.sharing = this.config.instance;
+        this.client = await share(this.sharing);
       } else await this.client.connect(this.transport(environment));
       const tools: Tool[] = [];
       let cursor: string | undefined;
@@ -49,6 +75,12 @@ export class McpBackend {
     return await this.client.callTool({ name: tool, arguments: args }, undefined, { signal, timeout: NO_TIMEOUT }) as CallToolResult;
   }
   async close(): Promise<void> {
+    if (this.sharing) {
+      const server = this.sharing;
+      this.sharing = undefined;
+      return leave(server);
+    }
+    if (this.config.type === "sdk") return;
     try { await this.client.close(); } catch { /* connection may have failed part-way through initialize */ }
   }
   private transport(environment: NodeJS.ProcessEnv) {
