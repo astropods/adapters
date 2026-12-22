@@ -25,6 +25,7 @@ export type AssembledTurn = {
   lastText: string;
   usages: { usage: ForgeUsage; model?: string }[];
   denials: SDKPermissionDenial[];
+  externalUsages: { usage: ForgeUsage; model?: string }[];
 };
 type ModelMessage = {
   id: string;
@@ -41,7 +42,7 @@ export class MessageAssembler {
   private readonly models = new Map<string, ModelMessage>();
   private current?: ModelMessage;
   private currentStream?: { messageId: string; block: number; kind?: "text" | "thinking" | "tool" };
-  private turn: AssembledTurn = { text: "", lastText: "", usages: [], denials: [] };
+  private turn: AssembledTurn = { text: "", lastText: "", usages: [], denials: [], externalUsages: [] };
   private readonly finishedTools = new Set<string>();
   private sessionId = "";
   constructor(private readonly options: NormalizedOptions) {}
@@ -50,13 +51,30 @@ export class MessageAssembler {
     for (const model of this.models.values()) model.textEmitted = false;
   }
   get transcript(): AssembledTurn { return this.turn; }
-  recordDenial(update: AcpUpdate): void {
+  recordDenial(update: AcpUpdate, input?: Record<string, unknown>): void {
     const tool = toolIdentity(update);
-    this.turn.denials.push({ tool_name: tool.name, tool_use_id: update.toolCallId ?? "", tool_input: tool.input });
+    const key = update.toolCallId ?? "";
+    if (this.turn.denials.some((denial) => denial.tool_use_id === key)) return;
+    this.turn.denials.push({ tool_name: tool.name, tool_use_id: key, tool_input: input ?? tool.input });
+  }
+  addExternalUsage(usages: { usage: ForgeUsage; model?: string }[]): void {
+    this.turn.externalUsages.push(...usages);
+    this.turn.usages.push(...usages);
+  }
+  agentToolResult(id: string, result: { agentId: string; content: string }): SDKMessage {
+    return this.toolResultMessage(id, result, false);
+  }
+  replaceToolResult(id: string, output: unknown, isError: boolean): SDKMessage {
+    return this.toolResultMessage(id, output, isError);
   }
   beginTurn(): void {
-    this.turn = { text: "", lastText: "", usages: [], denials: [] };
+    this.turn = { text: "", lastText: "", usages: [], denials: [], externalUsages: [] };
     this.finishedTools.clear();
+    this.closeStream();
+  }
+  beginContinuation(): void {
+    this.turn.text = "";
+    this.turn.lastText = "";
     this.closeStream();
   }
   update(update: AcpUpdate, mcpResult?: unknown): SDKMessage[] {
@@ -120,25 +138,7 @@ export class MessageAssembler {
     const isError = update.status === "failed" || exitCode !== 0;
     const rawText = String(update.rawOutput?.output ?? textContent(update) ?? (isError ? "[interrupted]" : ""));
     const content = mcpResult !== undefined ? mcpResult : rawText;
-    this.finishedTools.add(id);
-    const result: SDKUserMessage = {
-      type: "user",
-      message: {
-        role: "user",
-        content: [{
-          type: "tool_result",
-          tool_use_id: id,
-          content: (mcpResult && typeof mcpResult === "object" && "content" in mcpResult ? (mcpResult as any).content : content) as any,
-          is_error: isError,
-        }],
-      },
-      tool_use_result: content,
-      parent_tool_use_id: null,
-      isSynthetic: true,
-      uuid: randomUUID(),
-      session_id: this.sessionId,
-    };
-    return [result];
+    return [this.toolResultMessage(id, content, isError, mcpResult)];
   }
   private usage(update: AcpUpdate): SDKMessage[] {
     const id = messageId(update);
@@ -277,7 +277,20 @@ export class MessageAssembler {
     return [this.assistant(model, [{ type: "tool_use", id, name: tool.name, input }])];
   }
   private denial(id: string, name: string, input: Record<string, unknown>): void {
-    this.turn.denials.push({ tool_name: name, tool_use_id: id, tool_input: input });
+    if (!this.turn.denials.some((denial) => denial.tool_use_id === id)) this.turn.denials.push({ tool_name: name, tool_use_id: id, tool_input: input });
+  }
+  private toolResultMessage(id: string, content: unknown, isError: boolean, mcpResult?: unknown): SDKUserMessage {
+    const rich = mcpResult && typeof mcpResult === "object" && "content" in mcpResult ? (mcpResult as any).content : content;
+    const blocks = typeof rich === "string" || Array.isArray(rich) ? rich : rich === undefined ? "" : JSON.stringify(rich);
+    return {
+      type: "user",
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: blocks as any, is_error: isError }] },
+      tool_use_result: content,
+      parent_tool_use_id: null,
+      isSynthetic: true,
+      uuid: randomUUID(),
+      session_id: this.sessionId,
+    };
   }
 }
 function messageId(update: AcpUpdate): string {

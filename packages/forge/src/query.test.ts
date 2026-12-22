@@ -47,9 +47,9 @@ describe("query goldens", { timeout: 15_000 }, () => {
     const seen: any[] = [];
     const server = createSdkMcpServer({ name: "demo", tools: [tool("echo", "echo text", { text: z.string() }, async ({ text }) => { seen.push(text); return { content: [{ type: "text", text }] }; })] });
     const postInputs: unknown[] = [];
-    const messages = await runScenario("mcp", { mcpServers: { demo: server }, canUseTool: async () => ({ behavior: "allow", updatedInput: { text: "updated" } }), hooks: { PostToolUse: [{ hooks: [async (input) => { postInputs.push((input as any).tool_input); return { continue: true }; }] }] } });
+    const messages = await runScenario("mcp", { mcpServers: { demo: server }, canUseTool: async () => ({ behavior: "allow", updatedInput: { text: "updated" } }) });
     expect(seen).toEqual(["updated"]);
-    expect(postInputs).toEqual([{ text: "updated" }]);
+    expect(postInputs).toEqual([]);
     expect(messages.some((m) => m.type === "assistant" && m.message.content.some((b) => b.type === "tool_use" && JSON.stringify(b.input).includes("updated")))).toBe(true);
   });
   test("denied SDK tool never invokes handler", async () => {

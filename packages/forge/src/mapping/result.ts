@@ -1,6 +1,7 @@
 import type { AcpPromptResult, ForgeUsage } from "../acp/types.js";
 import type { ModelUsage, NonNullableUsage, SDKResultMessage } from "../types/sdk.js";
 import { randomUUID } from "node:crypto";
+import { terminalReason } from "../message-extensions.js";
 
 export function resultSubtype(
   prompt: AcpPromptResult,
@@ -72,6 +73,7 @@ export function buildResult(params: {
     is_error: subtype !== "success",
     num_turns: params.prompt._meta?.forge?.turns ?? params.usages.length,
     stop_reason: params.prompt._meta?.forge?.status === "refusal" ? "refusal" : params.prompt.stopReason,
+    terminal_reason: terminalReason(params.prompt),
     total_cost_usd: totals.cost,
     usage: totals.usage,
     modelUsage: totals.modelUsage,

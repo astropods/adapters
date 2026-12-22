@@ -2,7 +2,11 @@ import { logger } from "@astropods/adapter-core";
 import type { NormalizedOptions } from "./options.js";
 import type { HookCallback, HookInput, HookJSONOutput } from "./types/sdk.js";
 
-const SUPPORTED = new Set(["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "SessionEnd", "Stop"]);
+const SUPPORTED = new Set([
+  "PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "PermissionDenied",
+  "UserPromptSubmit", "SessionStart", "SessionEnd", "Stop", "PreCompact",
+]);
+const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionDenied"]);
 const warned = new Set<string>();
 export class HookDispatcher {
   constructor(private readonly options: NormalizedOptions, private readonly signal: AbortSignal) {
@@ -14,11 +18,16 @@ export class HookDispatcher {
     }
   }
   async run(event: HookInput["hook_event_name"], input: HookInput, toolUseId?: string, matcher?: string): Promise<HookJSONOutput[]> {
-    const callbacks = (this.options.hooks?.[event] ?? []).filter((entry) => !entry.matcher || !matcher || new RegExp(entry.matcher).test(matcher));
+    const callbacks = (this.options.hooks?.[event] ?? []).filter((entry) => {
+      if (!entry.matcher || !TOOL_EVENTS.has(event)) return true;
+      // SDK matchers apply to tool names. Without a tool identity (malformed input),
+      // do not silently run a guarded callback against an unrelated call.
+      return matcher !== undefined && new RegExp(entry.matcher).test(matcher);
+    });
     const results: HookJSONOutput[] = [];
     for (const entry of callbacks) {
       for (const hook of entry.hooks) {
-        const output = await runHook(hook, input, toolUseId, this.signal);
+        const output = await runHook(hook, input, toolUseId, this.signal, entry.timeout);
         if (output) results.push(output);
       }
     }
@@ -30,20 +39,68 @@ async function runHook(
   input: HookInput,
   toolUseId: string | undefined,
   signal: AbortSignal,
+  timeoutSeconds?: number,
 ): Promise<HookJSONOutput | void> {
-  return hook(input, toolUseId, { signal });
+  if (!timeoutSeconds || timeoutSeconds <= 0) return hook(input, toolUseId, { signal });
+  const timeout = AbortSignal.timeout(timeoutSeconds * 1000);
+  return hook(input, toolUseId, { signal: AbortSignal.any([signal, timeout]) });
 }
-export function preToolDecision(outputs: HookJSONOutput[]): { block?: boolean; reason?: string; updatedInput?: Record<string, unknown> } {
+export type PreToolDecision = {
+  block?: boolean;
+  allow?: boolean;
+  reason?: string;
+  updatedInput?: Record<string, unknown>;
+  additionalContext?: string;
+};
+export function preToolDecision(outputs: HookJSONOutput[]): PreToolDecision {
+  const result: PreToolDecision = {};
   for (const value of outputs) {
     if ("async" in value) continue;
-    const output = value;
-    const specific = output.hookSpecificOutput;
-    if (output.continue === false || output.decision === "block" || specific?.permissionDecision === "deny") {
-      return { block: true, reason: output.stopReason ?? output.reason ?? String(specific?.permissionDecisionReason ?? "Blocked by PreToolUse hook") };
+    const specific = value.hookSpecificOutput;
+    const reason = value.stopReason ?? value.reason ?? stringValue(specific?.permissionDecisionReason);
+    if (specific?.updatedInput) result.updatedInput = specific.updatedInput;
+    if (typeof specific?.additionalContext === "string") {
+      result.additionalContext = [result.additionalContext, specific.additionalContext].filter(Boolean).join("\n");
     }
-    if (specific?.permissionDecision === "ask") return { block: false, reason: specific.permissionDecisionReason };
-    if (specific?.permissionDecision === "allow") return { block: false };
-    if (specific?.updatedInput) return { updatedInput: specific.updatedInput };
+    if (value.continue === false || value.decision === "block" || specific?.permissionDecision === "deny") {
+      return { ...result, block: true, allow: false, reason: reason ?? "Blocked by PreToolUse hook" };
+    }
+    if (specific?.permissionDecision === "allow") {
+      result.allow = true;
+      result.reason = reason;
+    } else if (specific?.permissionDecision === "ask" || specific?.permissionDecision === "defer") {
+      // A later hook may still deny. An earlier allow cannot make an explicit ask run.
+      result.allow = false;
+      result.reason = reason;
+    }
   }
-  return {};
+  return result;
 }
+export function contexts(outputs: HookJSONOutput[]): string[] {
+  return outputs.flatMap((output) => "async" in output ? [] : typeof output.hookSpecificOutput?.additionalContext === "string"
+    ? [output.hookSpecificOutput.additionalContext]
+    : []);
+}
+export function stopDecision(outputs: HookJSONOutput[]): { block?: boolean; reason?: string; context?: string } {
+  const context = contexts(outputs).join("\n") || undefined;
+  for (const output of outputs) {
+    if ("async" in output) continue;
+    if (output.continue === false) return { block: true, reason: output.stopReason ?? output.reason ?? "Stopped by hook" };
+    if (output.decision === "block") return { context: [context, output.reason].filter(Boolean).join("\n") };
+  }
+  return { context };
+}
+export function denialDecision(outputs: HookJSONOutput[]): { retry: boolean } {
+  return { retry: outputs.some((output) => !("async" in output) && output.hookSpecificOutput?.retry === true) };
+}
+export function updatedToolOutput(outputs: HookJSONOutput[], original: unknown): unknown {
+  let output = original;
+  for (const value of outputs) {
+    if ("async" in value) continue;
+    const specific = value.hookSpecificOutput as { updatedToolOutput?: unknown; updatedMCPToolOutput?: unknown } | undefined;
+    if (specific && "updatedToolOutput" in specific) output = specific.updatedToolOutput;
+    else if (specific && "updatedMCPToolOutput" in specific) output = specific.updatedMCPToolOutput;
+  }
+  return output;
+}
+function stringValue(value: unknown): string | undefined { return typeof value === "string" ? value : undefined; }

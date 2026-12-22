@@ -36,10 +36,12 @@ export class McpBridge {
   private readonly controllers = new Set<AbortController>();
   private readonly correlations = new Map<string, Correlation>();
   onResult?: (sessionId: string, callId: string, result: CallToolResult, updatedInput?: Record<string, unknown>, permissionDenied?: boolean) => void;
+  onHandback?: (agentId: string, message: string) => void;
   constructor(
     private readonly options: NormalizedOptions,
     private readonly environment: QueryEnvironment,
     readonly backends: McpBackends,
+    private readonly preAuthorized: boolean | ((request: { server: string; tool: string; args: Record<string, unknown>; callId: string }) => boolean) = false,
   ) {}
   async start(): Promise<void> {
     await this.backends.connectAll(this.environment.env);
@@ -86,6 +88,8 @@ export class McpBridge {
         Authorization: `Bearer ${this.token}`,
         "X-Forge-Call": "${FORGE_PARENT_CALL}",
         "X-Forge-Session": "${FORGE_PARENT_SESSION}",
+        "X-Forge-Agent": "${FORGE_FROM}",
+        "X-Forge-Agent-Type": "${FORGE_AGENT_PROFILE}",
       },
     };
   }
@@ -159,6 +163,9 @@ export class McpBridge {
         server: backend.name, tool, args, toolUseId: call, internal: backend.internal,
         readOnlyHint: backend.tools.find((entry) => entry.name === tool)?.annotations?.readOnlyHint,
         signal,
+        preAuthorized: typeof this.preAuthorized === "function"
+          ? this.preAuthorized({ server: backend.name, tool, args, callId: call })
+          : this.preAuthorized,
       });
       if (!decision.allow) {
         const denial = { content: [{ type: "text", text: decision.reason ?? "Permission denied" }], isError: true } satisfies CallToolResult;
@@ -196,6 +203,10 @@ export class McpBridge {
         return { content: [{ type: "text", text: "MCP call was not authorized" }], isError: true };
       }
       const args = authorization.updatedInput ?? request.params.arguments ?? {};
+      if (serverName === "forge_adapter" && request.params.name === "SubagentHandback") {
+        const message = String((args as { message?: unknown }).message ?? "");
+        if (message) this.onHandback?.(session, message);
+      }
       const result = await backend.call(request.params.name, args, AbortSignal.any([extra.signal, requestSignal]));
       this.correlations.set(correlationKey(session, call), { result, updatedInput: authorization.updatedInput });
       this.onResult?.(session, call, result, authorization.updatedInput);

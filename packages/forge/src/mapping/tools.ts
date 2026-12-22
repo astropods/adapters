@@ -14,6 +14,16 @@ export function toolIdentity(update: AcpUpdate): NormalizedTool {
       mcp: meta.mcp,
     };
   }
+  if (meta?.tool?.name.startsWith("mcp__")) {
+    const input = meta.tool.input ?? objectInput(update.rawInput);
+    const match = /^mcp__([^_]+)__([^_]+)$/.exec(meta.tool.name);
+    return { name: meta.tool.name, input, ...(match ? { mcp: { server: match[1]!, tool: match[2]!, arguments: input } } : {}) };
+  }
+  // Native alias metadata identifies the adapter-hosted target separately from
+  // forge's built-in dispatcher name. Hooks/messages must expose the target.
+  const alias = (meta as unknown as { resolved?: { server: string; tool: string; arguments?: Record<string, unknown> }; alias?: { server: string; tool: string; arguments?: Record<string, unknown> } } | undefined)?.resolved
+    ?? (meta as unknown as { alias?: { server: string; tool: string; arguments?: Record<string, unknown> } } | undefined)?.alias;
+  if (alias) return { name: `mcp__${alias.server}__${alias.tool}`, input: { ...(alias.arguments ?? meta?.tool?.input ?? {}) } };
   const original = meta?.tool?.name ?? inferToolName(update);
   const input = meta?.tool?.input ?? objectInput(update.rawInput);
   return { name: claudeToolName(original), input: normalizeInput(original, input) };

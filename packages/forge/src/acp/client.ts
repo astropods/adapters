@@ -19,7 +19,6 @@ const MINIMUM_RELEASE = "2.7.0";
 export type AcpClientHandlers = {
   update(update: AcpUpdate): void;
   permission(request: AcpPermissionRequest): Promise<unknown>;
-  preToolUse(params: Record<string, unknown>): Promise<unknown>;
 };
 export class ForgeAcpClient {
   readonly peer: JsonRpcPeer;
@@ -58,8 +57,9 @@ export class ForgeAcpClient {
       clientInfo: { name: "astropods-adapter-forge", version: "0.1.0" },
     }, this.options.forge.startupTimeoutMs ?? 30_000);
     const feature = this.initialization.agentCapabilities?._meta?.forge;
-    const required = ["session-meta", "usage", "tool-identity", "permission-reason", "mcp-metadata", "resume-close", "modes", "config-options", "client-hooks"];
-    if (feature?.sdk !== 1 || required.some((name) => !feature.features?.includes(name))) {
+    const required = ["session-meta", "usage", "tool-identity", "permission-reason", "mcp-metadata", "resume-close", "modes", "config-options"];
+    const factoryFeatures = ["tool-aliases", "http-hooks", "fork", "agents", "approval-rules"];
+    if (feature?.sdk !== 1 || [...required, ...factoryFeatures].some((name) => !feature.features?.includes(name))) {
       throw new ForgeVersionError(
         `This adapter requires forge ${this.options.forge.minimumVersion ?? MINIMUM_RELEASE} or later ` +
           "with ACP SDK support. The installed forge did not advertise agentCapabilities._meta.forge.sdk = 1.",
@@ -67,9 +67,10 @@ export class ForgeAcpClient {
     }
     return this.initialization;
   }
-  async newSession(): Promise<string> {
-    const result = await this.peer.request<{ sessionId: string }>("session/new", this.sessionParams());
+  async newSession(sessionId?: string, forkFrom?: string): Promise<string> {
+    const result = await this.peer.request<{ sessionId: string }>("session/new", this.sessionParams(undefined, sessionId, forkFrom));
     this._sessionId = result.sessionId;
+    if (sessionId && result.sessionId !== sessionId) throw new Error(`forge did not honor requested sessionId ${sessionId}; it returned ${result.sessionId}`);
     return result.sessionId;
   }
   async resumeSession(sessionId: string): Promise<void> {
@@ -116,13 +117,13 @@ export class ForgeAcpClient {
     if (!this._sessionId) throw new Error("No forge session");
     return this._sessionId;
   }
-  private sessionParams(sessionId?: string): AcpSessionParams {
+  private sessionParams(sessionId?: string, newSessionId?: string, forkFrom?: string): AcpSessionParams {
     const systemPrompt = systemPromptMeta(this.options);
-    const clientHooks = Object.keys(this.options.hooks ?? {}).filter((name) => name === "PreToolUse");
     const forge: Record<string, unknown> = {
       ...(systemPrompt ? { systemPrompt } : {}),
       permissionRules: permissionRules(this.options),
-      ...(clientHooks.length ? { clientHooks } : {}),
+      ...(newSessionId ? { sessionId: newSessionId } : {}),
+      ...(forkFrom ? { forkFrom } : {}),
     };
     return {
       cwd: this.options.cwd,
@@ -134,7 +135,6 @@ export class ForgeAcpClient {
   }
   private async onRequest(method: string, params: unknown): Promise<unknown> {
     if (method === "session/request_permission") return this.handlers.permission(params as AcpPermissionRequest);
-    if (method === "_forge/pre_tool_use") return this.handlers.preToolUse((params ?? {}) as Record<string, unknown>);
     throw Object.assign(new Error(`Unsupported forge client request: ${method}`), { code: -32601 });
   }
   private onNotification(method: string, params: unknown): void {

@@ -12,6 +12,8 @@ export type McpGateInput = {
   toolUseId: string;
   readOnlyHint?: boolean;
   signal: AbortSignal;
+  /** Aliased/native calls have already passed PreToolUse and forge's gate. */
+  preAuthorized?: boolean;
 };
 export type PermissionDecision = {
   allow: boolean;
@@ -19,8 +21,10 @@ export type PermissionDecision = {
   updatedInput?: Record<string, unknown>;
   interrupt?: boolean;
   remember?: boolean;
+  retry?: boolean;
 };
 export async function gateMcpTool(options: NormalizedOptions, input: McpGateInput): Promise<PermissionDecision> {
+  if (input.preAuthorized) return { allow: true };
   const name = `mcp__${input.server}__${input.tool}`;
   if (matchesAnyRule(options.disallowedTools, name, input.args)) {
     return { allow: false, reason: `Tool ${name} is disallowed by disallowedTools` };
@@ -30,6 +34,7 @@ export async function gateMcpTool(options: NormalizedOptions, input: McpGateInpu
   if (mode === "bypassPermissions" || matchesAnyRule(options.allowedTools, name, input.args)) {
     return { allow: true };
   }
+  if (mode === "auto") return { allow: false, reason: `Tool ${name} requires forge's auto-mode rule judge; a direct MCP bridge call has no PreToolUse decision` };
   if (mode === "plan" && input.readOnlyHint === true) return { allow: true };
   if (mode === "dontAsk" || mode === "plan") {
     return { allow: false, reason: `Tool ${name} is not permitted in ${mode} mode` };
@@ -50,15 +55,22 @@ export async function gateAcpPermission(
     return { allow: false, reason: `Tool ${tool.name} is disallowed by disallowedTools` };
   }
   if (options.permissionMode === "acceptEdits" && tool.name === "Edit") return { allow: true };
-  if (matchesAnyRule(options.allowedTools, tool.name, tool.input)) return { allow: true };
-  if (options.permissionMode === "dontAsk") return { allow: false, reason: "dontAsk mode denied this tool" };
+  if (options.permissionMode === "bypassPermissions" || matchesAnyRule(options.allowedTools, tool.name, tool.input)) return { allow: true };
+  if (options.permissionMode === "auto") {
+    // A5's rule judge denies definitively. Never turn that into an interactive
+    // canUseTool ask (Factory explicitly sets permissionPrompts: "none").
+    return { allow: true };
+  }
+  if (options.permissionMode === "dontAsk" || options.permissionMode === "plan" || !options.canUseTool || options.permissionPrompts === "none") {
+    return { allow: false, reason: `Tool ${tool.name} is not permitted in ${options.permissionMode} mode${options.permissionPrompts === "none" ? " with permissionPrompts: none" : ""}` };
+  }
   const decision = await askCanUseTool(options, tool.name, tool.input, {
     toolUseID: request.toolCall.toolCallId ?? randomUUID(),
     signal,
     title: request.toolCall.title,
   });
   if (decision.allow && decision.updatedInput && !sameJson(decision.updatedInput, tool.input)) {
-    return { allow: false, reason: "forge cannot apply updatedInput to its built-in tools" };
+    return { allow: false, reason: "updatedInput must be applied by a PreToolUse hook before forge's permission gate" };
   }
   return decision;
 }
@@ -68,7 +80,7 @@ export async function askCanUseTool(
   input: Record<string, unknown>,
   context: { toolUseID: string; signal: AbortSignal; title?: string },
 ): Promise<PermissionDecision> {
-  if (!options.canUseTool) return { allow: false, reason: "Permission denied: no canUseTool callback is configured" };
+  if (!options.canUseTool || options.permissionPrompts === "none") return { allow: false, reason: "Permission denied: permission prompts are disabled or no canUseTool callback is configured" };
   const requestId = `perm_${randomUUID()}`;
   let result: PermissionResult | null;
   try {
@@ -97,7 +109,7 @@ export function acpOutcome(decision: PermissionDecision, canRemember: boolean): 
       outcome: "selected",
       optionId: decision.allow ? (canRemember ? "allow_always" : "allow_once") : "reject_once",
     },
-    ...(!decision.allow && decision.reason ? { _meta: { forge: { reason: decision.reason } } } : {}),
+    ...(!decision.allow && decision.reason ? { _meta: { forge: { reason: decision.reason, retry: decision.retry === true } } } : {}),
   };
 }
 function sameJson(a: unknown, b: unknown): boolean {

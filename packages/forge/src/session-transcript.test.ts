@@ -1,0 +1,50 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { normalizeOptions } from "./options.js";
+import { createQueryEnvironment } from "./environment.js";
+import { claudeSessionLayout, configureClaudeSessionEnvironment, cwdSlug } from "./session-transcript.js";
+
+const roots: string[] = [];
+afterEach(async () => { while (roots.length) await rm(roots.pop()!, { recursive: true, force: true }); });
+describe("Claude-compatible forge transcripts", () => {
+  test("stores forge source beside a Claude-shaped rendering and passes the config dir", async () => {
+    const root = await mkdtemp(join(tmpdir(), "transcripts-")); roots.push(root);
+    const cwd = join(root, "work tree"); await mkdir(cwd);
+    const config = join(root, "claude");
+    const options = normalizeOptions({ cwd, env: { CLAUDE_CONFIG_DIR: config } });
+    const environment = createQueryEnvironment(options);
+    const layout = claudeSessionLayout(options, environment);
+    configureClaudeSessionEnvironment(options, environment, layout);
+    const id = "11111111-1111-4111-8111-111111111111";
+    layout.prepare(id);
+    await layout.append({ type: "user", message: { role: "user", content: "hello" }, parent_tool_use_id: null, session_id: id });
+    await layout.append({ type: "assistant", message: { id: "m1", type: "message", role: "assistant", model: "glm", content: [{ type: "text", text: "answer" }], stop_reason: null, stop_sequence: null, usage: {} } as any, parent_tool_use_id: null, session_id: id });
+    expect(environment.env.CLAUDE_CONFIG_DIR).toBe(config);
+    expect(environment.env.FORGE_SESSION_DIR).toBe(join(config, "projects", cwdSlug(cwd), "forge"));
+    const lines = (await readFile(layout.path(id), "utf8")).trim().split("\n").map(JSON.parse);
+    expect(lines.map((line) => line.type)).toEqual(["user", "assistant"]);
+    expect(lines[1].message.content[0].text).toBe("answer");
+    expect(lines[1].timestamp).toBeString();
+    environment.cleanup();
+  });
+  test("resume requires the copied forge source and fork carries it into a new id", async () => {
+    const root = await mkdtemp(join(tmpdir(), "transcript-fork-")); roots.push(root);
+    const cwd = join(root, "work"); await mkdir(cwd);
+    const options = normalizeOptions({ cwd, env: { CLAUDE_CONFIG_DIR: join(root, "claude") } });
+    const environment = createQueryEnvironment(options);
+    const layout = claudeSessionLayout(options, environment);
+    const source = "11111111-1111-4111-8111-111111111111";
+    const target = "22222222-2222-4222-8222-222222222222";
+    expect(() => layout.prepare(target, source, true)).toThrow("does not exist");
+    await mkdir(layout.directory, { recursive: true });
+    await writeFile(layout.forgePath(source), '{"type":"session_start","payload":{}}\n');
+    await writeFile(layout.path(source), '{"type":"user","message":{"content":"before"}}\n');
+    layout.prepare(target, source, true);
+    expect(await readFile(layout.forgePath(target), "utf8")).toContain("session_start");
+    expect(await readFile(layout.path(target), "utf8")).toContain("before");
+    expect(await readFile(layout.forgePath(source), "utf8")).toContain("session_start");
+    environment.cleanup();
+  });
+});

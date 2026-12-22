@@ -14,7 +14,7 @@ describe("permission matrix", () => {
     test(`${mode} with callback`, async () => {
       const options = normalizeOptions({ permissionMode: mode, allowDangerouslySkipPermissions: true, canUseTool: async () => ({ behavior: "allow" }) });
       const decision = await gateMcpTool(options, { server: "s", tool: "t", args: {}, toolUseId: "id", signal: new AbortController().signal });
-      expect(decision.allow).toBe(mode !== "dontAsk" && mode !== "plan");
+      expect(decision.allow).toBe(mode !== "dontAsk" && mode !== "plan" && mode !== "auto");
     });
   }
   test("plan allows a read-only MCP tool", async () => {
@@ -37,5 +37,20 @@ describe("permission matrix", () => {
   test("updatedInput is preserved", async () => {
     const decision = await gateMcpTool(normalizeOptions({ canUseTool: async () => ({ behavior: "allow", updatedInput: { safe: true } }) }), { server: "s", tool: "t", args: {}, toolUseId: "id", signal: new AbortController().signal });
     expect(decision.updatedInput).toEqual({ safe: true });
+  });
+});
+
+describe("factory permission order", () => {
+  test("pre-authorized calls skip only the bridge's duplicate gate", async () => {
+    const options = normalizeOptions({ permissionMode: "auto" });
+    expect((await gateMcpTool(options, { server: "s", tool: "t", args: {}, toolUseId: "id", signal: new AbortController().signal, preAuthorized: true })).allow).toBe(true);
+    expect((await gateMcpTool(options, { server: "s", tool: "t", args: {}, toolUseId: "id", signal: new AbortController().signal })).allow).toBe(false);
+  });
+  test("permissionPrompts none denies even with a canUseTool callback", async () => {
+    let called = false;
+    const options = normalizeOptions({ permissionPrompts: "none", canUseTool: async () => { called = true; return { behavior: "allow" }; } });
+    const decision = await gateMcpTool(options, { server: "s", tool: "t", args: {}, toolUseId: "id", signal: new AbortController().signal });
+    expect(decision.allow).toBe(false);
+    expect(called).toBe(false);
   });
 });
