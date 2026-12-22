@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { StreamHooks } from "@astropods/adapter-core";
 import { ForgeAdapter } from "./forge-adapter.js";
-import { fakeForge, world } from "../../tests/helpers.js";
+import { fakeForge, scripts, world } from "../../tests/helpers.js";
 
 const worlds: Array<Awaited<ReturnType<typeof world>>> = [];
 const adapters: ForgeAdapter[] = [];
@@ -83,7 +83,7 @@ describe("ForgeAdapter", () => {
   test("a cancelled turn leaves the conversation usable, in the same process", async () => {
     // Before forge is asked, while it starts, and during the turn.
     for (const after of [0, 30, 400]) {
-      const w = await world(after === 400 ? "interrupt" : "text"); worlds.push(w);
+      const w = await world(after === 400 ? "interrupt" : { ...scripts.text, startDelayMs: 150 }); worlds.push(w);
       const adapter = new ForgeAdapter({ name: "forge-test", dataDir: join(w.root, "data"), options: { cwd: w.root, env: w.env, pathToForgeExecutable: fakeForge } }); adapters.push(adapter);
       const controller = new AbortController();
       const first = recorder();
