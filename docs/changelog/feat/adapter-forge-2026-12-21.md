@@ -2,18 +2,44 @@
 
 ## Summary
 
-`@astropods/adapter-forge` adds a Claude Agent SDK-shaped `query()` that runs Postman forge over ACP, plus an Astro `serve()` adapter. It supports custom and remote MCP servers, permission callbacks, streaming messages, resume, structured output, and OpenInference telemetry without bundling forge binaries.
+`@astropods/adapter-forge` runs code written for the Claude Agent SDK on Postman
+forge instead of Claude Code. It has the SDK's `query()`, `tool()` and
+`createSdkMcpServer()`, with the same messages, hooks, permission modes,
+sub-agents, sessions and structured output, and an Astro `serve()` adapter.
 
 ## Design
 
-Each query owns one ACP process and a temporary, private forge home. MCP backends remain connected for the query and sit behind an authenticated loopback Streamable HTTP bridge. Forge keeps its Bash-first route-B tool model: list, read the schema, then call. The adapter, as the tool host, applies Claude's permission rules before a bridge call and maps forge ACP permission requests for built-in tools.
+**Forge is not bundled.** The adapter starts the `forge` it finds and talks to it
+over ACP. It checks at startup that this forge has every feature it needs, and
+throws `ForgeVersionError` if not, rather than running with part of the surface.
 
-`serve()` keeps one warm process per conversation, serializes turns, expires idle processes, and persists session ids and transcripts under the data directory for restart resume. AGENT, LLM, and TOOL spans use the shared Astro OpenTelemetry provider.
+**One query is one forge process**, with a private home that is removed when it
+ends. MCP servers, in-process ones included, stay connected for the query behind
+one loopback HTTP server with a random token.
 
-The adapter requires a forge release containing the matching ACP SDK feature advertisement; it fails early with `ForgeVersionError` rather than attempting a partial compatibility fallback.
+**One place decides every tool call.** Forge asks over HTTP before each call, for
+the main agent and for every sub-agent, since a sub-agent is a process of its own
+that the adapter has no other link to. `PreToolUse` hooks, permission rules,
+`canUseTool` and the permission mode are then applied in the SDK's order. In
+`auto`, forge's own judge has the last word.
+
+**Tools keep the names the SDK gives them** in messages, hooks and rules, whatever
+forge calls them. By default the model reaches MCP tools through forge's shell,
+as forge does; `toolAliases` and `forge.nativeTools` offer them natively.
+
+**Forge chooses the model.** `model` is accepted and ignored with one warning.
+
+`serve()` keeps one warm process per conversation, runs its turns one at a time,
+closes idle processes, and resumes a conversation after a restart. Turns, model
+calls and tool calls use the shared OpenTelemetry provider.
 
 ## Migration
 
-Replace `@anthropic-ai/claude-agent-sdk` or `@astropods/adapter-claude-agent-sdk` with `@astropods/adapter-forge` for the supported surface. Install forge separately with Node.js 22 or later, and configure an OpenAI-compatible provider or `GATEWAY_KEY`.
+None for the other adapters. To move an agent, change the import to
+`@astropods/adapter-forge`, install forge 2.6.5 or later with its setup script,
+and set `GATEWAY_KEY`. The package README lists the options that behave
+differently, warn or throw.
 
-Review the README's option support table and known gaps before migrating. In particular, MCP tools intentionally use forge's list/schema/call discovery flow, session forking and file rewind are unavailable, and unsupported Claude-only options either warn or throw instead of being silently approximated.
+The lockfile now resolves `@anthropic-ai/claude-agent-sdk` to 0.3.347, which this
+package's type comparison is written against. The range in
+`adapter-claude-agent-sdk` is unchanged.
