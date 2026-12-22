@@ -6,7 +6,7 @@ A Claude Agent SDK-shaped adapter that runs [Postman forge](https://github.com/p
 
 - Node.js 22 or later. When Node is absent but Bun is available, the adapter uses Bun to run forge. Windows is not supported.
 - A forge release containing the ACP SDK feature set. The adapter checks the feature advertisement at startup and throws `ForgeVersionError` for older forge versions.
-- The `forge` executable on `PATH`, `FORGE_BIN`, `options.pathToForgeExecutable`, or the optional `@postman-eng/forge` peer in `node_modules`. The npm package deliberately does not install forge or any platform binaries by default.
+- The `forge` executable on `PATH`, `FORGE_BIN`, `options.pathToForgeExecutable`, or the optional `@postman-eng/forge` peer in `node_modules`. The npm package deliberately does not install forge or any platform binaries by default. Install forge with its own setup script. In a container image, run that script during the build and put `~/.local/bin` on `PATH`; forge's guide has the lines to copy.
 - Forge chooses the model. It signs in with `GATEWAY_KEY`, taken from `options.env` or from the process's own environment. Claude's sign-in variables (`ANTHROPIC_API_KEY` and names that start with it, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_OAUTH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`) and forge's own model and provider variables are not passed to it. `GATEWAY_KEY=placeholder` is enough to run the tests, which use a scripted model.
 - Zod. Tools you define may use Zod 3.25 or later, or Zod 4.
 - `Glob` and `Grep` need ripgrep: `rg` on `PATH`, or the copy forge installs beside itself.
