@@ -117,20 +117,15 @@ function routeCommand(server: string, tool: string, args: Record<string, unknown
   return `forge mcp call ${server} ${tool} '${JSON.stringify(args).replaceAll("'", `'\\''`)}'`;
 }
 /** A child definition for forge: no model, since a child runs on its parent's, tools under the names forge declares them by, and its skills in its prompt. */
-export function forgeAgents(options: Options, skillText: (name: string) => string | undefined = () => undefined): Record<string, Record<string, unknown>> | undefined {
+export function forgeAgents(options: Options, skillText: (name: string) => string = () => ""): Record<string, Record<string, unknown>> | undefined {
   if (!options.agents) return undefined;
   const { toolAliases } = forgeToolConfiguration(options);
   const declared = (name: string): string => Object.entries(toolAliases).find(([, a]) => publicToolName(a.server, a.tool) === name || `mcp__${a.server}__${a.tool}` === name)?.[0] ?? name;
   return Object.fromEntries(Object.entries(options.agents).map(([name, definition]) => {
     const { description, prompt, effort, tools, disallowedTools, maxTurns, skills } = definition;
-    const loaded = (skills ?? []).map((skill) => {
-      const text = skillText(skill);
-      if (text === undefined) throw new Error(`Agent ${name} names skill ${JSON.stringify(skill)}, which options.skills and options.plugins do not provide`);
-      return `## Skill ${skill}\n\n${text}`;
-    });
     return [name, {
       description,
-      prompt: [prompt, ...loaded].join("\n\n"),
+      prompt: [prompt, ...(skills ?? []).map((skill) => `## Skill ${skill}\n\n${skillText(skill)}`)].join("\n\n"),
       ...(typeof effort === "string" ? { effort } : {}),
       ...(maxTurns !== undefined ? { maxTurns } : {}),
       // A definition with no list inherits every tool, as in the SDK.

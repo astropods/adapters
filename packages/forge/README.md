@@ -93,7 +93,7 @@ Supported mappings include `cwd`, `additionalDirectories`, `env`, `tools`, `tool
 
 `env` is the whole environment of the forge process, as in the SDK. Without it, forge gets the current process's environment. The adapter adds `PATH` and `GATEWAY_KEY` when `env` leaves them out.
 
-With `CLAUDE_CONFIG_DIR` in the environment, transcripts are kept in the SDK's folder layout, with forge's own transcript in a `forge` folder beside them. Copy the whole folder to resume or fork a session elsewhere. `persistSession: false` writes nothing outside a temporary folder. `total_cost_usd` and `modelUsage` cover the conversation so far and `usage` the last turn, all including sub-agents and the judge; a resumed session starts from zero.
+With `CLAUDE_CONFIG_DIR` in the environment, a session is kept in the SDK's folder layout: its messages in `<id>.jsonl`, and forge's own transcripts in the `<id>` folder beside it. Copy both to resume or fork the session elsewhere. `persistSession: false` writes nothing outside a temporary folder. `total_cost_usd` and `modelUsage` cover the conversation so far and `usage` the last turn, all including sub-agents and the judge; a resumed session starts from zero.
 
 `model`, `fallbackModel`, and `setModel()` are accepted and ignored with one process-wide warning: forge owns routing and may change the model when an image arrives. `supportedModels()` returns only `auto`. `settings.autoCompactEnabled` and `settings.autoCompactWindow` configure compaction; `settings.promptCacheTtl` is Claude-only and ignored with one warning. Results include `terminal_reason`, model API failures can carry assistant `error`, and compaction emits `system/compact_boundary` with `compact_metadata`.
 

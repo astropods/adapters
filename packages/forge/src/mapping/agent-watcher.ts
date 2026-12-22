@@ -20,7 +20,8 @@ export type AgentOutput = {
   status: "completed" | "async_launched";
   agentId: string;
   agentType?: string;
-  prompt?: string;
+  /** The model of its last reply. Forge chooses one for each. */
+  resolvedModel?: string;
   content: { type: "text"; text: string }[];
   totalDurationMs: number;
   totalTokens: number;
@@ -40,6 +41,7 @@ type Child = {
   tail: EventTail;
   tokens: number;
   toolUses: number;
+  model?: string;
   begun: string;
   report?: { summary: string; status: string; ts: string };
   /** The Agent call this sub-agent answered has its result. */
@@ -115,6 +117,7 @@ export class AgentWatcher {
     return {
       status: child.report ? "completed" : "async_launched", agentId: child.id,
       ...(child.start.agent_type ? { agentType: child.start.agent_type } : {}),
+      ...(child.model ? { resolvedModel: child.model } : {}),
       content: [{ type: "text", text: said }],
       totalDurationMs: child.report ? elapsed(child.begun, child.report.ts) : 0, totalTokens: child.tokens, totalToolUseCount: child.toolUses,
       ...(handed !== undefined && handed !== child.report?.summary ? { handedBack: true } : {}),
@@ -208,6 +211,7 @@ export class AgentWatcher {
   private reply(child: Child, event: ForgeEvent): void {
     const { payload } = event;
     const call = modelCall(event);
+    child.model = call.model;
     this.count(child, call);
     for (const part of Array.isArray(payload.parts) ? payload.parts : []) {
       if (!["text", "thinking", "tool_use"].includes(part?.type)) continue;

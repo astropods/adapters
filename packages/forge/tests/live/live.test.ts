@@ -91,6 +91,17 @@ describe.skipIf(process.env.FORGE_LIVE !== "1")("real forge", () => {
       expect(toolResults(messages)[0].tool_use_result).toMatchObject({ content: [{ text: "child-done" }] });
     }
   }, 60_000);
+  test("a sub-agent forked from the conversation is followed from where it starts", async () => {
+    const w = await make();
+    const fork = `TOOL:Agent ${JSON.stringify({ description: "carry on", subagent_type: "fork", prompt: "carry on" })}`;
+    const messages = await play(w, script("RUN:before-the-fork", fork, "RUN:in-the-fork-and-after", "SAY:finished"));
+    const parent = toolUses(messages).find((block) => block.name === "Agent").id;
+    // What it copied from its parent is not its own work.
+    expect(toolUses(messages, parent).map((block) => block.input.command)).toEqual(["in-the-fork-and-after"]);
+    expect(messages.filter((message) => (message as any).subtype === "task_notification")).toMatchObject([{ tool_use_id: parent, status: "completed" }]);
+    expect(toolResults(messages).find((message) => message.message.content[0].tool_use_id === parent)!.tool_use_result).toMatchObject({ status: "completed", agentType: "fork", content: [{ text: "finished" }] });
+    expect(resultOf(messages)).toMatchObject({ result: "finished", num_turns: 4 });
+  }, 60_000);
   test("a hook ends the run, or keeps it going", async () => {
     const w = await make();
     const stopped = await play(w, script("RUN:one", "RUN:two"), { hooks: { PostToolBatch: on(() => ({ continue: false, stopReason: "drain" })) } });

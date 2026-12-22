@@ -52,6 +52,7 @@ export async function decideTool(options: NormalizedOptions, names: ToolNames, r
 function outsideAgent(options: NormalizedOptions, name: string, agent: ToolRequest["agent"], covered: (rules: string[] | undefined, kind: "allow" | "deny") => boolean): string | undefined {
   if (!agent) return name === "SubagentHandback" ? "SubagentHandback is available only inside a sub-agent" : undefined;
   if (name === "SubagentHandback") return undefined;
+  if (name === "StructuredOutput") return "StructuredOutput is the main agent's final answer. Send yours with SubagentHandback";
   const definition = agent.type && options.agents && Object.hasOwn(options.agents, agent.type) ? options.agents[agent.type] : undefined;
   if (!definition) return undefined;
   if (covered(definition.disallowedTools, "deny") || (definition.tools && !covered(definition.tools, "allow"))) return `Tool ${name} is not available to the ${agent.type} agent`;

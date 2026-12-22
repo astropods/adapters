@@ -259,7 +259,10 @@ describe("the process forge runs in", () => {
     const messages = await play(w, options);
     expect(toolResults(messages).map((message) => [message.message.content[0].is_error, JSON.stringify(message.tool_use_result).includes("Look twice")])).toEqual([[false, true], [true, false]]);
     expect(messages[0]).toMatchObject({ skills: ["work:review"] });
-    await expect(play(await make("text"), { ...options, agents: { a: { description: "d", prompt: "p", skills: ["work:absent"] } } })).rejects.toThrow("names skill");
+    // A sub-agent's skills come from the plugins, whether or not the main agent may load them.
+    const agents = { a: { description: "d", prompt: "p", skills: ["work:review"] } };
+    expect(resultOf(await play(await make("text"), { plugins: options.plugins, agents }))).toMatchObject({ subtype: "success" });
+    await expect(play(await make("text"), { ...options, agents: { a: { ...agents.a, skills: ["work:absent"] } } })).rejects.toThrow("SKILL.md");
   });
 });
 test("reserved server names are refused", () => {

@@ -1,17 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ForgeAcpClient, terminate } from "./acp/client.js";
 import type { AcpContentBlock, AcpPermissionRequest, AcpPromptResult, AcpUpdate } from "./acp/types.js";
 import { resolveForgeBinary } from "./binary.js";
 import { CallRecords } from "./call-records.js";
 import { Decisions, FORGE_HOOK_EVENTS } from "./decide.js";
-import { createQueryEnvironment, newestSessionForCwd, type QueryEnvironment } from "./environment.js";
+import { createQueryEnvironment, type QueryEnvironment } from "./environment.js";
 import { AbortError } from "./errors.js";
 import { forgeSpawnLimits } from "./factory-options.js";
 import { HookServer } from "./hook-server.js";
 import { HookDispatcher, contexts, stopReason } from "./hooks.js";
-import { loadLocalSkills, type LocalSkill } from "./local-skills.js";
+import { loadLocalSkills, localSkill, type LocalSkill } from "./local-skills.js";
 import { AgentWatcher, usageEvents } from "./mapping/agent-watcher.js";
 import { MessageAssembler, usageCost } from "./mapping/assembler.js";
 import { objectInput, toolRuleMatches } from "./mapping/tools.js";
@@ -22,7 +23,7 @@ import { assistantError, compactBoundary } from "./message-extensions.js";
 import { isPermissionMode, normalizeOptions, requireBypassConsent, warnModelIgnored, type NormalizedOptions } from "./options.js";
 import { acpOutcome, gateAcpPermission } from "./permissions.js";
 import { reservedToolServer } from "./reserved-tools.js";
-import { sessionTranscripts, type SessionTranscripts } from "./session-transcript.js";
+import { newestSession, sessionTranscripts, type SessionPlan, type SessionTranscripts } from "./session-transcript.js";
 import { STRUCTURED_OUTPUT_PROMPT, STRUCTURED_OUTPUT_SERVER, StructuredOutputCapture } from "./structured-output.js";
 import { ForgeTelemetry } from "./telemetry.js";
 import { ADAPTER_TOOL_SERVER, FORGE_BUILT_IN_TOOLS, ToolNames, forgeAgents, publicToolName } from "./tool-aliases.js";
@@ -82,7 +83,7 @@ export class ForgeQuery implements Query {
     this.assembler = new MessageAssembler(this.options);
     this.hooks = new HookDispatcher(this.options);
     const servers = { ...this.options.mcpServers };
-    const hosted = reservedToolServer(this.options, { loadSkill: (name) => this.skillText(name), skills: this.skills, forge: () => resolveForgeBinary(this.options) });
+    const hosted = reservedToolServer(this.options, { loadSkill: (name) => this.skills.find((skill) => skill.qualified === name || skill.name === name)?.text, skills: this.skills, forge: () => resolveForgeBinary(this.options) });
     if (hosted) servers[hosted.name] = hosted;
     if (this.structured.config) servers[this.structured.config.name] = this.structured.config;
     this.decisions = new Decisions(this.options, this.names, this.calls, this.hooks, {
@@ -223,10 +224,11 @@ export class ForgeQuery implements Query {
   }
   private async start(): Promise<void> {
     const environment = this.environment = createQueryEnvironment(this.options);
-    const transcripts = this.transcripts = sessionTranscripts(this.options, environment);
+    const plan = this.plan(environment);
+    const transcripts = this.transcripts = sessionTranscripts(this.options, environment, plan);
     this.servers = Promise.all([this.bridge.start(this.options.env ?? process.env), this.hookServer.start()]);
     const [mcpServers, hook] = await this.servers;
-    const agents = forgeAgents(this.options, (name) => this.skillText(name));
+    const agents = forgeAgents(this.options, (name) => localSkill(this.options, name).text);
     const spawn = forgeSpawnLimits(this.options);
     environment.configure({ mcpServers, hooks: Object.fromEntries(FORGE_HOOK_EVENTS.map((event) => [event, [hook]])), ...(agents ? { agents } : {}), ...(spawn ? { spawn } : {}) });
     if (this.closing) throw new AbortError();
@@ -235,7 +237,10 @@ export class ForgeQuery implements Query {
       permission: (request) => this.onPermission(request),
     });
     await this.client.initialize();
-    const sessionId = await this.openSession(environment, transcripts);
+    const sessionId = plan.id;
+    if (plan.resume) await this.client.resumeSession(sessionId);
+    else await this.client.newSession(sessionId, plan.forkFrom);
+    transcripts.opened();
     this.assembler.setSession(sessionId);
     this.telemetry.setSession(sessionId);
     await this.watch(sessionId, transcripts);
@@ -243,24 +248,16 @@ export class ForgeQuery implements Query {
     this.emit(this.init);
     this.wake();
   }
-  private async openSession(environment: QueryEnvironment, transcripts: SessionTranscripts): Promise<string> {
+  private plan(environment: QueryEnvironment): SessionPlan {
     const { sessionId, forkSession } = this.options;
-    const resume = this.options.resume ?? (this.options.continue ? newestSessionForCwd(environment.sessionDir, this.options.cwd) : undefined);
+    const resume = this.options.resume ?? (this.options.continue ? newestSession(this.options, environment) : undefined);
     if (forkSession && !resume) throw new Error("options.forkSession requires options.resume");
     if (sessionId && resume && !forkSession) throw new Error("options.sessionId with options.resume requires options.forkSession: a resumed session keeps its id");
-    const client = this.client!;
-    if (resume && !forkSession) {
-      transcripts.prepare(resume, resume);
-      await client.resumeSession(resume);
-      return resume;
-    }
-    const id = sessionId ?? randomUUID();
-    transcripts.prepare(id, resume, forkSession === true);
-    return client.newSession(id, resume);
+    return resume && !forkSession ? { id: resume, resume: true } : { id: sessionId ?? randomUUID(), ...(resume ? { forkFrom: resume } : {}) };
   }
   /** Reads the session's own transcript from here on: what it held before was paid for by the run it came from. */
   private async watch(sessionId: string, transcripts: SessionTranscripts): Promise<void> {
-    const path = transcripts.forgePath(sessionId);
+    const path = join(transcripts.directory, `${sessionId}.jsonl`);
     const size = await stat(path).then((file) => file.size, () => 0);
     const tail = new EventTail(path);
     const past = size ? await tail.read() : [];
@@ -387,8 +384,7 @@ export class ForgeQuery implements Query {
     };
   }
   private serverStatuses(): McpServerStatus[] { return this.bridge.backends.statuses.filter(({ name }) => !OWN_SERVERS.has(name)); }
-  private skillText(name: string): string | undefined { return this.skills.find((skill) => skill.qualified === name || skill.name === name)?.text; }
-  private transcriptPath(): string { return this.client?.sessionId && this.transcripts ? this.transcripts.path(this.client.sessionId) : ""; }
+  private transcriptPath(): string { return this.transcripts?.path ?? ""; }
   private hookInput(event: HookInput["hook_event_name"], extra: Record<string, unknown>): HookInput {
     return { hook_event_name: event, session_id: this.client?.sessionId ?? "", transcript_path: this.transcriptPath(), cwd: this.options.cwd, permission_mode: this.options.permissionMode, ...extra } as unknown as HookInput;
   }

@@ -39,7 +39,7 @@ describe("sub-agents", () => {
     const responses: any[] = [];
     const messages = await play(w, { ...options, hooks: { PostToolUse: on((input) => { responses.push([input.tool_name, input.agent_id, input.tool_response]); }) } });
     expect(responses[0]).toEqual(["SubagentHandback", CHILD, { success: true }]);
-    expect(responses[1]).toMatchObject(["Agent", undefined, { status: "completed", agentId: CHILD, agentType: "reviewer", content: [{ type: "text", text: "VERDICT: pass" }], totalToolUseCount: 1 }]);
+    expect(responses[1]).toMatchObject(["Agent", undefined, { status: "completed", agentId: CHILD, agentType: "reviewer", resolvedModel: "global.zai.glm-5.3", content: [{ type: "text", text: "VERDICT: pass" }], totalToolUseCount: 1 }]);
     expect((await w.heard()).find((text) => text.includes("VERDICT"))).toContain(`[agent ${CHILD}]`);
     expect(toolResults(messages).at(-1)).toMatchObject({ parent_tool_use_id: null, tool_use_result: { agentId: CHILD, content: [{ type: "text", text: "VERDICT: pass" }] }, message: { content: [{ tool_use_id: "agent_1", content: [{ type: "text", text: "VERDICT: pass" }] }] } });
     expect(messages.at(-1)!.type).toBe("result");
@@ -54,6 +54,14 @@ describe("sub-agents", () => {
       expect(toolResults(messages).filter((message) => message.message.content[0].tool_use_id === "agent_1")).toHaveLength(1);
       expect(resultOf(messages)).toMatchObject({ subtype: "success", result: "all done" });
     }
+  });
+  test("the final answer is the main agent's to give, not a sub-agent's", async () => {
+    const { options } = sandbox();
+    const give = (id: string, answer: string) => call(id, "StructuredOutput", { value: { answer } });
+    const w = await of(start("agent_1", { session: CHILD, replies: [{ calls: [give("s1", "the child's")] }], report: "done" }), give("s2", "the parent's"));
+    const messages = await play(w, { ...options, agents: { reviewer: { description: "d", prompt: "p" } }, outputFormat: { type: "json_schema", schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] } } });
+    expect(resultOf(messages).structured_output).toEqual({ answer: "the parent's" });
+    expect((await w.heard())[0]).toContain("SubagentHandback");
   });
   test("an id used again names the sub-agent it started this time", async () => {
     const { options } = sandbox();
