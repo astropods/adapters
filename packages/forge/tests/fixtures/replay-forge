@@ -1,0 +1,4 @@
+#!/bin/sh
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BUN_BIN=$(command -v bun)
+exec "$BUN_BIN" "$SCRIPT_DIR/replay-forge.ts" "$@"

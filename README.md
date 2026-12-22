@@ -15,6 +15,7 @@ Astro is a platform-agnostic deployment platform for AI agents — it doesn't ca
 | [`@astropods/adapter-ai-sdk`](./packages/ai-sdk) | Vercel AI SDK adapter. Serves an `Experimental_Agent` over messaging and exposes `astroTelemetry()` to wire `experimental_telemetry` to Astro's OTLP exporter. |
 | [`@astropods/adapter-langchain`](./packages/langchain-js) | LangChain.js adapter. Serves a `createAgent`/`createReactAgent` agent over messaging and exposes `instrumentLangChain()` for OpenTelemetry tracing. |
 | [`@astropods/adapter-claude-agent-sdk`](./packages/claude-agent-sdk) | Drop-in replacement for `@anthropic-ai/claude-agent-sdk` that adds OpenTelemetry instrumentation. |
+| [`@astropods/adapter-forge`](./packages/forge) | Claude Agent SDK drop-in that runs Postman forge over ACP, with MCP tools, OpenTelemetry, and Astro `serve()`. |
 | [`astropods-adapter-core`](./packages/core-py) | Python port of `adapter-core`: the same `AgentAdapter` interface and messaging bridge, plus an `astropods_adapter_core.auth` module for agents serving their own HTTP surface. |
 | [`astropods-adapter-langchain`](./packages/langchain) | Python LangChain adapter. Wraps a `create_agent` executor and serves it over messaging, with `OpenAIVoice` and `setup_observability()` alongside. |
 
