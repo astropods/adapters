@@ -15,7 +15,7 @@ import type {
 } from "./types.js";
 import type { PermissionMode } from "../types/sdk.js";
 
-const MINIMUM_RELEASE = "2.7.0";
+const MINIMUM_RELEASE = "2.6.5";
 export type AcpClientHandlers = {
   update(update: AcpUpdate): void;
   permission(request: AcpPermissionRequest): Promise<unknown>;
