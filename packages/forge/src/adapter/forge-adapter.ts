@@ -5,13 +5,13 @@ import { trace, SpanStatusCode } from "@opentelemetry/api";
 import { createTraceparent, logger, type AgentAdapter, type AgentConfig, type StreamHooks, type StreamOptions } from "@astropods/adapter-core";
 import type { Options } from "../types/options.js";
 import type { SDKMessage, SDKUserMessage } from "../types/sdk.js";
+import { warnModelIgnored } from "../options.js";
 import { ConversationStore } from "./conversation-store.js";
 import { SessionPool } from "./session-pool.js";
 
 export type ForgeAdapterConfiguration = {
   name: string;
   options?: Omit<Options, "resume" | "continue" | "abortController" | "forge" | number | symbol> & { forge?: Options["forge"] };
-  models?: string[];
   dataDir?: string;
   idleTtlMs?: number;
   maxProcesses?: number;
@@ -20,11 +20,9 @@ export class ForgeAdapter implements AgentAdapter {
   readonly name: string;
   private readonly pool: SessionPool;
   private readonly options: NonNullable<ForgeAdapterConfiguration["options"]>;
-  private readonly models?: string[];
   constructor(config: ForgeAdapterConfiguration) {
     this.name = config.name;
     this.options = config.options ?? {};
-    this.models = config.models;
     const dataDir = config.dataDir ?? "/data";
     const store = new ConversationStore(dataDir);
     this.pool = new SessionPool(this.options, store, join(dataDir, "forge", "sessions"), config.idleTtlMs, config.maxProcesses);
@@ -39,7 +37,7 @@ export class ForgeAdapter implements AgentAdapter {
     return {
       systemPrompt: systemPromptText(this.options?.systemPrompt),
       tools,
-      models: this.models,
+      models: ["auto"],
       supportsHistory: false,
     };
   }
@@ -53,6 +51,7 @@ export class ForgeAdapter implements AgentAdapter {
       let output = "";
       const abort = () => { /* SessionPool owns the per-turn abort listener. */ };
       try {
+        warnModelIgnored(options.model !== undefined);
         const content = await promptBlocks(prompt, options);
         const message: SDKUserMessage = {
           type: "user",
@@ -75,7 +74,7 @@ export class ForgeAdapter implements AgentAdapter {
               }
             }
           }
-        }, options.model, options.signal);
+        }, undefined, options.signal);
         if (options.signal?.aborted) throw abortError();
         if (result.type === "result" && result.is_error) {
           throw new Error(result.subtype === "success" ? result.result : result.errors.join("\n"));

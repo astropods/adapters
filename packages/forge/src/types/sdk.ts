@@ -8,7 +8,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { UUID } from "node:crypto";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
 
-export type ApiKeySource = "user" | "project" | "org" | "temporary" | "oauth" | "none";
+export type ApiKeySource = "ANTHROPIC_API_KEY" | "apiKeyHelper" | "/login managed key" | "user" | "project" | "org" | "temporary" | "oauth" | "none";
 export type PermissionMode =
   | "default"
   | "acceptEdits"
@@ -70,19 +70,38 @@ export type BaseHookInput = {
   permission_mode?: string;
   prompt_id?: string;
 };
-export type PreToolUseHookInput = BaseHookInput & {
-  hook_event_name: "PreToolUse";
+export type ToolHookFields = {
   tool_name: string;
   tool_input: unknown;
-  tool_use_id: string;
-};
-export type PostToolUseHookInput = BaseHookInput & {
-  hook_event_name: "PostToolUse";
-  tool_name: string;
-  tool_input: unknown;
-  tool_response: unknown;
   tool_use_id: string;
   duration_ms?: number;
+  agent_id?: string;
+  agent_type?: string;
+};
+export type PreToolUseHookInput = BaseHookInput & ToolHookFields & {
+  hook_event_name: "PreToolUse";
+};
+export type PostToolUseHookInput = BaseHookInput & ToolHookFields & {
+  hook_event_name: "PostToolUse";
+  tool_response: unknown;
+};
+export type PostToolUseFailureHookInput = BaseHookInput & ToolHookFields & {
+  hook_event_name: "PostToolUseFailure";
+  error: string;
+  is_interrupt?: boolean;
+};
+export type PostToolBatchHookInput = BaseHookInput & {
+  hook_event_name: "PostToolBatch";
+  tool_calls: Array<{ tool_name: string; tool_input: unknown; tool_use_id: string; tool_response?: unknown }>;
+};
+export type PermissionDeniedHookInput = BaseHookInput & ToolHookFields & {
+  hook_event_name: "PermissionDenied";
+  reason: string;
+};
+export type PreCompactHookInput = BaseHookInput & {
+  hook_event_name: "PreCompact";
+  trigger: "manual" | "auto";
+  custom_instructions: string | null;
 };
 export type UserPromptSubmitHookInput = BaseHookInput & {
   hook_event_name: "UserPromptSubmit";
@@ -90,11 +109,11 @@ export type UserPromptSubmitHookInput = BaseHookInput & {
 };
 export type SessionStartHookInput = BaseHookInput & {
   hook_event_name: "SessionStart";
-  source: "startup" | "resume" | "clear" | "compact";
+  source: "startup" | "resume" | "clear" | "compact" | "fork";
 };
 export type SessionEndHookInput = BaseHookInput & {
   hook_event_name: "SessionEnd";
-  reason: "clear" | "resume" | "logout" | "prompt_input_exit" | "other" | "bypass_permissions_disabled";
+  reason: "clear" | "resume" | "logout" | "prompt_input_exit" | "other";
 };
 export type StopHookInput = BaseHookInput & {
   hook_event_name: "Stop";
@@ -103,6 +122,10 @@ export type StopHookInput = BaseHookInput & {
 export type HookInput =
   | PreToolUseHookInput
   | PostToolUseHookInput
+  | PostToolUseFailureHookInput
+  | PostToolBatchHookInput
+  | PermissionDeniedHookInput
+  | PreCompactHookInput
   | UserPromptSubmitHookInput
   | SessionStartHookInput
   | SessionEndHookInput
@@ -126,8 +149,8 @@ export type SyncHookJSONOutput = {
 };
 export type AsyncHookJSONOutput = { async: true; asyncTimeout?: number };
 export type HookJSONOutput = SyncHookJSONOutput | AsyncHookJSONOutput;
-export type HookCallback = (
-  input: HookInput,
+export type HookCallback = <Input extends HookInput = HookInput>(
+  input: Input,
   toolUseID: string | undefined,
   options: { signal: AbortSignal },
 ) => Promise<HookJSONOutput | void> | HookJSONOutput | void;
@@ -135,15 +158,17 @@ export interface HookCallbackMatcher {
   matcher?: string;
   hooks: HookCallback[];
   timeout?: number;
+  onFailure?: "continue" | "block";
 }
 export type HookEvent =
-  | "PreToolUse"
-  | "PostToolUse"
-  | "UserPromptSubmit"
-  | "SessionStart"
-  | "SessionEnd"
-  | "Stop"
-  | string;
+  | "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PostToolBatch"
+  | "Notification" | "UserPromptSubmit" | "UserPromptExpansion" | "SessionStart"
+  | "SessionEnd" | "Stop" | "StopFailure" | "Interrupt" | "SubagentStart"
+  | "SubagentStop" | "PreCompact" | "PostCompact" | "PreModelSwitch" | "PostModelSwitch"
+  | "PermissionRequest" | "PermissionDenied" | "Setup" | "TeammateIdle" | "TaskCreated"
+  | "TaskCompleted" | "Elicitation" | "ElicitationResult" | "ConfigChange" | "WorktreeCreate"
+  | "WorktreeRemove" | "InstructionsLoaded" | "CwdChanged" | "FileChanged" | "DirectoryAdded"
+  | "MessageDisplay" | "PreSkillShellCommand";
 export type { PreToolUseHookSpecificOutput, PostToolUseHookSpecificOutput };
 type PreToolUseHookSpecificOutput = {
   hookEventName: "PreToolUse";
@@ -198,6 +223,36 @@ export type McpSetServersResult = {
 };
 
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type AgentDefinition = {
+  description: string;
+  tools?: string[];
+  disallowedTools?: string[];
+  prompt: string;
+  model?: string;
+  skills?: string[];
+  maxTurns?: number;
+  autoCompactWindow?: number;
+  background?: boolean;
+  omitClaudeMd?: boolean;
+  memory?: "user" | "project" | "local";
+  effort?: EffortLevel | number;
+  permissionMode?: PermissionMode;
+};
+export type SdkPluginConfig = { type: "local"; path: string };
+export type ApprovalRules = {
+  environment?: string[];
+  allow?: string[];
+  soft_deny?: string[];
+  hard_deny?: string[];
+  classifyAllShell?: boolean;
+};
+export type Settings = {
+  autoCompactEnabled?: boolean;
+  autoCompactWindow?: number;
+  promptCacheTtl?: "5m" | "1h";
+  autoMode?: ApprovalRules;
+  [key: string]: unknown;
+};
 export type ThinkingConfig =
   | { type: "adaptive"; display?: "summarized" | "omitted" }
   | { type: "enabled"; budgetTokens?: number; display?: "summarized" | "omitted" }
@@ -226,7 +281,21 @@ export type SDKPermissionDenial = {
   tool_use_id: string;
   tool_input: Record<string, unknown>;
 };
-export type SDKSystemMessage = {
+export type SDKCompactBoundaryMessage = {
+  type: "system";
+  subtype: "compact_boundary";
+  compact_metadata: {
+    trigger: "manual" | "auto";
+    pre_tokens: number;
+    post_tokens?: number;
+    duration_ms?: number;
+    preserved_segment?: { head_uuid: UUID; anchor_uuid: UUID; tail_uuid: UUID };
+    preserved_messages?: { anchor_uuid: UUID; uuids: UUID[] };
+  };
+  uuid: UUID;
+  session_id: string;
+};
+export type SDKSystemInitMessage = {
   type: "system";
   subtype: "init";
   apiKeySource: ApiKeySource;
@@ -244,10 +313,12 @@ export type SDKSystemMessage = {
   uuid: UUID;
   session_id: string;
 };
+export type SDKAssistantMessageError = "authentication_failed" | "oauth_org_not_allowed" | "account_on_hold" | "verification_required" | "billing_error" | "rate_limit" | "overloaded" | "invalid_request" | "model_not_found" | "server_error" | "unknown" | "max_output_tokens" | "cloud_credential_error";
 export type SDKAssistantMessage = {
   type: "assistant";
   message: BetaMessage;
   parent_tool_use_id: string | null;
+  error?: SDKAssistantMessageError;
   uuid: UUID;
   session_id: string;
 };
@@ -268,6 +339,7 @@ export type SDKPartialAssistantMessage = {
   session_id: string;
   ttft_ms?: number;
 };
+export type TerminalReason = "blocking_limit" | "rapid_refill_breaker" | "prompt_too_long" | "image_error" | "model_error" | "api_error" | "malformed_tool_use_exhausted" | "aborted_streaming" | "aborted_tools" | "stop_hook_prevented" | "hook_stopped" | "tool_deferred" | "max_turns" | "background_requested" | "completed" | "budget_exhausted" | "five_hour_line_reached" | "structured_output_retry_exhausted" | "tool_deferred_unavailable" | "turn_setup_failed";
 export type SDKResultSuccess = {
   type: "result";
   subtype: "success";
@@ -282,6 +354,7 @@ export type SDKResultSuccess = {
   modelUsage: Record<string, ModelUsage>;
   permission_denials: SDKPermissionDenial[];
   structured_output?: unknown;
+  terminal_reason?: TerminalReason;
   uuid: UUID;
   session_id: string;
 };
@@ -302,10 +375,12 @@ export type SDKResultError = {
   modelUsage: Record<string, ModelUsage>;
   permission_denials: SDKPermissionDenial[];
   errors: string[];
+  terminal_reason?: TerminalReason;
   uuid: UUID;
   session_id: string;
 };
 export type SDKResultMessage = SDKResultSuccess | SDKResultError;
+export type SDKSystemMessage = SDKSystemInitMessage | SDKCompactBoundaryMessage;
 export type SDKMessage =
   | SDKSystemMessage
   | SDKAssistantMessage

@@ -11,7 +11,7 @@ const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); _resetWarningsForTests(); });
 describe("options", () => {
   test("rejects unsupported controls", () => {
-    for (const key of ["forkSession", "resumeSessionAt", "sessionId", "spawnClaudeCodeProcess", "agent"]) {
+    for (const key of ["resumeSessionAt", "spawnClaudeCodeProcess", "agent"]) {
       expect(() => normalizeOptions({ [key]: true })).toThrow(`options.${key}`);
     }
   });
@@ -37,15 +37,16 @@ describe("environment", () => {
     cleanup.push(() => rm(root, { recursive: true, force: true }));
     process.env.FORGE_PARENT_SESSION = "parent";
     process.env.FORGE_APPROVAL = "yolo";
-    const environment = createQueryEnvironment(normalizeOptions({ cwd: root, permissionMode: "plan", persistSession: false, model: "m", forge: { provider: { baseUrl: "http://localhost:9999/v1", apiKeyEnv: "TEST_KEY", models: ["m"] }, providerId: "test" } }));
+    const environment = createQueryEnvironment(normalizeOptions({ cwd: root, permissionMode: "plan", persistSession: false, model: "m" }));
     cleanup.push(() => environment.cleanup());
     expect(environment.env.FORGE_PARENT_SESSION).toBeUndefined();
     expect(environment.env.FORGE_APPROVAL).toBeUndefined();
     expect(environment.env.FORGE_NO_AGENTS_MD).toBe("1");
     expect(environment.env.FORGE_SESSION_DIR).toContain(environment.root);
     const config = JSON.parse(await readFile(join(environment.home, "config.json"), "utf8"));
-    expect(config).toMatchObject({ provider: "test", approval: { mode: "plan" }, history: false, mcpServers: {} });
-    expect(config.providers.test).toMatchObject({ kind: "openai", baseURL: "http://localhost:9999/v1", apiKeyEnv: "TEST_KEY" });
+    expect(config).toMatchObject({ approval: { mode: "plan" }, history: false, mcpServers: {}, mcpDescriptions: true });
+    expect(config).not.toHaveProperty("provider");
+    expect(config).not.toHaveProperty("model");
     delete process.env.FORGE_PARENT_SESSION;
     delete process.env.FORGE_APPROVAL;
   });

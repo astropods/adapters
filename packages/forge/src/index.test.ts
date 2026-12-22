@@ -4,9 +4,22 @@ import * as Forge from "./index.js";
 
 export const KNOWN_UNSUPPORTED = new Set([
   "SYSTEM_PROMPT_DYNAMIC_BOUNDARY",
+  // Claude-only built-in catalog; forge has its own, intentionally smaller set.
+  "BUILTIN_TOOL_NAMES",
+  "CommandMatcher",
   "DirectConnectError",
   "DirectConnectTransport",
   "parseDirectConnectUrl",
+  "FileIndex",
+  "LEGACY_TOOL_NAME_ALIASES",
+  "ORG_POLICY_LIMIT_PREFIXES",
+  "USAGE_LIMIT_ERROR_PREFIXES",
+  "USAGE_TRANSITION_PREFIXES",
+  "USAGE_WARNING_PREFIXES",
+  "archiveSession",
+  "unarchiveSession",
+  "matchDeniedModels",
+  "prewarm",
   "HOOK_EVENTS",
   "EXIT_REASONS",
   "startup",

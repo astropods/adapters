@@ -1,4 +1,5 @@
 import type {
+  AgentDefinition,
   CanUseTool,
   EffortLevel,
   HookCallbackMatcher,
@@ -6,6 +7,8 @@ import type {
   McpServerConfig,
   OutputFormat,
   PermissionMode,
+  SdkPluginConfig,
+  Settings,
   ThinkingConfig,
 } from "./sdk.js";
 
@@ -14,8 +17,12 @@ export type Options = {
   abortController?: AbortController;
   additionalDirectories?: string[];
   agent?: string;
-  agents?: Record<string, unknown>;
+  agents?: Record<string, AgentDefinition>;
   allowedTools?: string[];
+  /** Redirect built-in calls to an MCP tool, for example Bash to mcp__factory__bash. */
+  toolAliases?: Record<string, string>;
+  /** The exact set of forge built-ins to offer. Aliased tools are declared separately. */
+  tools?: string[] | { type: "preset"; preset: "claude_code" };
   canUseTool?: CanUseTool;
   continue?: boolean;
   cwd?: string;
@@ -43,12 +50,14 @@ export type Options = {
   permissionMode?: PermissionMode;
   allowDangerouslySkipPermissions?: boolean;
   permissionPromptToolName?: string;
-  plugins?: unknown[];
+  permissionPrompts?: "host" | "none";
+  plugins?: SdkPluginConfig[];
+  skills?: string[] | "all";
   resume?: string;
   sessionId?: string;
   resumeSessionAt?: string;
   sandbox?: unknown;
-  settings?: unknown;
+  settings?: Settings | string;
   settingSources?: SettingSource[];
   debug?: boolean;
   debugFile?: string;
@@ -57,35 +66,21 @@ export type Options = {
   systemPrompt?:
     | string
     | string[]
-    | { type: "preset"; preset: "claude_code"; append?: string; excludeDynamicSections?: boolean };
+    | { type: "custom"; prompt: string | string[]; snapshot?: boolean }
+    | { type: "preset"; preset: "claude_code"; append?: string; excludeDynamicSections?: boolean; snapshot?: boolean };
   persistSession?: boolean;
   spawnClaudeCodeProcess?: (...args: any[]) => any;
   forge?: ForgeOptions;
   [unsupportedOption: string]: unknown;
 };
 
-export type ForgeProviderDefinition = {
-  /** forge provider kind; OpenAI-compatible endpoints use `openai`. */
-  kind?: "openai";
-  /** @deprecated Use kind. */
-  wire?: "openai" | "anthropic-messages";
-  endpoint?: string;
-  baseUrl?: string;
-  apiKey?: string;
-  apiKeyEnv?: string;
-  model?: string;
-  models?: string[];
-  headers?: Record<string, string>;
-  [providerOption: string]: unknown;
-};
 export type ForgeOptions = {
-  provider?: ForgeProviderDefinition | string;
-  providerId?: string;
+  /** Additional mcp__server__tool identities to expose as native model tools. */
+  nativeTools?: string[];
   approvalMode?: "strict" | "safe-yolo" | "yolo" | "no-execute" | "plan";
   modules?: Record<string, boolean>;
   memory?: boolean;
   sessionDir?: string;
-  credentialsPath?: string;
   budgetTokens?: number;
   startupTimeoutMs?: number;
   /** Minimum forge release, primarily useful for prerelease builds. */

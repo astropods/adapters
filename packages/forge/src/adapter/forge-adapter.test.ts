@@ -106,12 +106,13 @@ describe("ForgeAdapter", () => {
     await running;
     expect(r.calls.filter(([name]) => name === "error")).toHaveLength(1);
   });
-  test("model is forwarded and getConfig declares models", async () => {
+  test("forge always advertises auto and ignores a per-turn model", async () => {
     const w = await world("text"); worlds.push(w);
-    const adapter = new ForgeAdapter({ name: "forge-test", dataDir: join(w.root, "data"), models: ["m1", "m2"], options: { cwd: w.root, pathToForgeExecutable: (await import("../../tests/helpers.js")).fakeForge } }); adapters.push(adapter);
-    expect(adapter.getConfig()).toMatchObject({ models: ["m1", "m2"], supportsHistory: false });
+    const adapter = new ForgeAdapter({ name: "forge-test", dataDir: join(w.root, "data"), options: { cwd: w.root, pathToForgeExecutable: (await import("../../tests/helpers.js")).fakeForge } }); adapters.push(adapter);
+    expect(adapter.getConfig()).toMatchObject({ models: ["auto"], supportsHistory: false });
     const r = recorder();
-    await adapter.stream("hello", r.hooks, { conversationId: "c1", userId: "u1", model: "m2" });
-    expect(r.calls.filter(([name]) => name === "error"), JSON.stringify(r.calls)).toHaveLength(1);
+    await adapter.stream("hello", r.hooks, { conversationId: "c1", userId: "u1", model: "claude-opus" });
+    expect(r.calls.filter(([name]) => name === "error"), JSON.stringify(r.calls)).toHaveLength(0);
+    expect(r.calls.filter(([name]) => name === "finish")).toHaveLength(1);
   });
 });

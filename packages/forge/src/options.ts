@@ -3,20 +3,14 @@ import type { ForgeOptions, Options } from "./types/options.js";
 import type { PermissionMode } from "./types/sdk.js";
 
 const REJECTED = [
-  "forkSession",
   "resumeSessionAt",
-  "sessionId",
   "spawnClaudeCodeProcess",
   "agent",
 ] as const;
 const WARNED = [
-  "fallbackModel",
-  "agents",
-  "plugins",
   "sandbox",
   "betas",
   "enableFileCheckpointing",
-  "settings",
   "executable",
   "executableArgs",
   "extraArgs",
@@ -46,6 +40,15 @@ export function normalizeOptions(input: Options = {}): NormalizedOptions {
     }
   }
   for (const name of WARNED) warnIgnored(name, input[name]);
+  // Model selections are accepted for source compatibility, but forge always routes.
+  // One process-wide notice covers model, fallbackModel and Query.setModel().
+  warnModelIgnored(input.model !== undefined || input.fallbackModel !== undefined);
+  warnIgnored("settings.promptCacheTtl", typeof input.settings === "object" ? input.settings.promptCacheTtl : undefined);
+  if (input.tools !== undefined && !Array.isArray(input.tools)) {
+    if (input.tools.type !== "preset" || input.tools.preset !== "claude_code") {
+      throw new Error("options.tools must be an allow-list or the claude_code preset");
+    }
+  }
   if (input.persistSession === undefined && input.resumeSessionAt !== undefined) {
     throw new Error("options.resumeSessionAt is not supported");
   }
@@ -69,6 +72,11 @@ export function warnIgnored(name: string, value: unknown): void {
   warned.add(name);
   logger.warn(`@astropods/adapter-forge ignores options.${name}; forge has no equivalent`);
 }
+export function warnModelIgnored(ignored = true): void {
+  if (!ignored || warned.has("model")) return;
+  warned.add("model");
+  logger.warn("@astropods/adapter-forge ignores model, fallbackModel and setModel(); forge chooses the model");
+}
 export function forgeApprovalMode(options: NormalizedOptions): string {
   return options.forge.approvalMode ?? FORGE_MODES[options.permissionMode];
 }
@@ -90,6 +98,7 @@ export function systemPromptMeta(options: Options): { mode: "replace" | "append"
   if (prompt === undefined) return undefined;
   if (typeof prompt === "string") return { mode: "replace", text: prompt };
   if (Array.isArray(prompt)) return { mode: "replace", text: prompt.join("\n\n") };
+  if (prompt.type === "custom") return { mode: "replace", text: Array.isArray(prompt.prompt) ? prompt.prompt.join("\n\n") : prompt.prompt };
   return { mode: "append", text: prompt.append ?? "" };
 }
 export function permissionRules(options: Options): { allow: string[]; deny: string[]; ask: string[] } {

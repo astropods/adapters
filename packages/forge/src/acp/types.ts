@@ -16,6 +16,12 @@ export type ForgeMeta = {
   tool?: { name: string; input: Record<string, unknown> };
   mcp?: { server: string; tool: string; arguments: Record<string, unknown> };
   reason?: string;
+  terminal_reason?: string;
+  error?: string;
+  trigger?: "manual" | "auto";
+  pre_tokens?: number;
+  post_tokens?: number;
+  duration_ms?: number;
 };
 export type ForgeUsage = {
   input: number;

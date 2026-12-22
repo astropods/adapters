@@ -4,8 +4,11 @@ import { statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { delimiter } from "node:path";
 import { randomUUID } from "node:crypto";
+import { forgeRuntimeEnvironment } from "./binary.js";
 import { forgeApprovalMode, forgeEffort } from "./options.js";
-import { providerConfig } from "./provider.js";
+import { providerConfig, testProviderModel } from "./provider.js";
+import { testProvider } from "./internal-test-options.js";
+import { forgeToolConfiguration } from "./tool-aliases.js";
 import type { NormalizedOptions } from "./options.js";
 import type { McpServerConfig } from "./types/sdk.js";
 
@@ -18,6 +21,15 @@ const LINEAGE = [
   "FORGE_ARGV_FILE",
   "FORGE_APPROVAL",
   "FORGE_POLICY",
+  "FORGE_MODEL",
+  "FORGE_PROVIDER",
+  "FORGE_SERVED_MODEL",
+];
+const ANTHROPIC_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 export type QueryEnvironment = {
   root: string;
@@ -66,13 +78,19 @@ function childEnvironment(
   sessionDir: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...(options.env ?? {}) };
-  for (const key of LINEAGE) delete env[key];
+  for (const key of [...LINEAGE, ...ANTHROPIC_KEYS]) delete env[key];
   env.FORGE_HOME = home;
   env.FORGE_SESSION_DIR = sessionDir;
-  const credentials = options.forge.credentialsPath ?? join(homedir(), ".forge", "credentials.json");
-  if (options.forge.credentialsPath || existsSync(credentials)) env.FORGE_CREDENTIALS_PATH = credentials;
-  else delete env.FORGE_CREDENTIALS_PATH;
-  if (options.model) env.FORGE_MODEL = options.model;
+  if (testProvider(options)) {
+    const credentials = join(homedir(), ".forge", "credentials.json");
+    if (existsSync(credentials)) env.FORGE_CREDENTIALS_PATH = credentials;
+    else delete env.FORGE_CREDENTIALS_PATH;
+  } else {
+    // Factory authentication comes only from GATEWAY_KEY, never an option or file.
+    delete env.FORGE_CREDENTIALS_PATH;
+  }
+  const testModel = testProviderModel(options);
+  if (testModel) env.FORGE_MODEL = testModel;
   if (options.maxTurns !== undefined) env.FORGE_MAX_TURNS = String(options.maxTurns);
   const effort = forgeEffort(options);
   if (effort) env.FORGE_EFFORT = effort;
@@ -84,14 +102,20 @@ function childEnvironment(
   env.FORGE_ACP_CLIENT = "astropods-adapter-forge";
   const binary = options.pathToForgeExecutable ?? process.env.FORGE_BIN;
   if (binary?.includes("/")) env.PATH = `${dirname(resolve(binary))}${delimiter}${env.PATH ?? ""}`;
-  return env;
+  return forgeRuntimeEnvironment(env);
 }
 function configDocument(options: NormalizedOptions): Record<string, unknown> {
+  const settings = typeof options.settings === "object" ? options.settings : undefined;
+  const approvalRules = options.permissionMode === "auto"
+    ? Object.fromEntries((["environment", "allow", "soft_deny", "hard_deny"] as const).map((key) => [key, settings?.autoMode?.[key] ?? ["$defaults"]]))
+    : undefined;
   return {
     ...providerConfig(options),
-    ...(options.model ? { model: options.model } : {}),
-    approval: { mode: forgeApprovalMode(options) },
+    ...forgeToolConfiguration(options),
+    approval: { mode: forgeApprovalMode(options), ...(approvalRules ? { rules: approvalRules } : {}) },
     ...(options.forge.modules ? { modules: options.forge.modules } : {}),
+    ...(settings?.autoCompactEnabled !== undefined ? { autoCompact: settings.autoCompactEnabled } : {}),
+    ...(settings?.autoCompactWindow !== undefined ? { autoCompactWindow: settings.autoCompactWindow } : {}),
     telemetry: false,
     flags: false,
     update: { check: false },

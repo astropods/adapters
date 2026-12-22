@@ -15,11 +15,11 @@ try {
     model: profile.model,
     env: { FORGE_STUB_KEY: "stub" },
     includePartialMessages: true,
-    forge: {
+    __forgeTestProvider: {
       providerId: profile.provider,
       provider: { ...profile.providers[profile.provider], models: [{ id: profile.model, catalog: "anthropic/claude-opus-4-5" }] },
-      startupTimeoutMs: 30_000,
     },
+    forge: { startupTimeoutMs: 30_000 },
   };
   const messages = [];
   for await (const message of query({ prompt: "SCRIPT:RUN:printf first;;RUN:printf second", options })) messages.push(message);

@@ -6,5 +6,5 @@ export { ConversationStore } from "./adapter/conversation-store.js";
 export { SessionPool } from "./adapter/session-pool.js";
 export { AbortError, ForgeNotFoundError, ForgeVersionError, ForgeProcessError, ForgeProtocolError } from "./errors.js";
 export * from "./types/sdk.js";
-export type { Options, ForgeOptions, ForgeProviderDefinition, SettingSource } from "./types/options.js";
+export type { Options, ForgeOptions, SettingSource } from "./types/options.js";
 export type { ForgeServeOptions } from "./adapter/serve.js";

@@ -21,11 +21,11 @@ try {
     allowDangerouslySkipPermissions: true,
     model: provider.model,
     mcpServers: { demo: server },
-    forge: {
+    __forgeTestProvider: {
       providerId: provider.provider,
       provider: { ...provider.providers[provider.provider], models: [{ id: provider.model, catalog: "anthropic/claude-opus-4-5" }] },
-      startupTimeoutMs: 30_000,
     },
+    forge: { startupTimeoutMs: 30_000 },
   };
   const q = query({ prompt: "SAY:live-hello", options });
   const messages = [];

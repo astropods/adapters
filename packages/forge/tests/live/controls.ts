@@ -15,12 +15,11 @@ try {
     pathToForgeExecutable: forgeBin,
     model: profile.model,
     env: { FORGE_STUB_KEY: "stub" },
-    forge: {
+    __forgeTestProvider: {
       providerId: profile.provider,
       provider: { ...profile.providers[profile.provider], models: [{ id: profile.model, catalog: "anthropic/claude-opus-4-5" }] },
-      sessionDir: join(root, "sessions"),
-      startupTimeoutMs: 30_000,
     },
+    forge: { sessionDir: join(root, "sessions"), startupTimeoutMs: 30_000 },
   };
   const deniedReasons: string[] = [];
   const denied = query({ prompt: "RUN:rm -rf /tmp/not-a-real-target", options: { ...options, canUseTool: async () => ({ behavior: "deny" as const, message: "factory denied this command" }) } });
