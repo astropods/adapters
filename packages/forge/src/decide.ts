@@ -1,168 +1,227 @@
-import { createServer, type Server } from "node:http";
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import type { QueryEnvironment } from "./environment.js";
+import { isDeepStrictEqual } from "node:util";
+import type { CallRecord, CallRecords } from "./call-records.js";
+import { HookDispatcher, contexts, preToolDecision, retryRequested, stopDecision, stopReason, updatedToolOutput } from "./hooks.js";
+import type { AgentOutput } from "./mapping/agent-watcher.js";
+import { objectInput } from "./mapping/tools.js";
 import type { NormalizedOptions } from "./options.js";
-import { HookDispatcher, contexts, denialDecision, preToolDecision, stopDecision, updatedToolOutput } from "./hooks.js";
-import type { HookInput, HookJSONOutput } from "./types/sdk.js";
+import { decideTool } from "./permissions.js";
+import { searchText } from "./search.js";
+import { publicToolName, type McpMeta, type ToolNames } from "./tool-aliases.js";
+import type { HookInput } from "./types/sdk.js";
 
-/** One loopback endpoint shared by forge's root and every spawned child. */
-export class FactoryHookServer {
-  private server?: Server;
-  private readonly token = randomBytes(32).toString("base64url");
-  private readonly controllers = new Set<AbortController>();
+export const FORGE_HOOK_EVENTS = ["PreToolUse", "PermissionDenied", "PostToolUse", "PostToolBatch", "Stop", "PreCompact", "SessionStart"] as const;
+type Reply = Record<string, unknown>;
+type Request = Record<string, unknown>;
+type Agent = { id: string; type?: string };
+export type DecisionHost = {
+  rootSession(): string;
+  transcriptPath(): string;
+  /** Whether the MCP server marks this tool as read-only. */
+  readOnly(server: string, tool: string): boolean | undefined;
+  /** The result of an Agent call, once its sub-agent has reported. */
+  agentOutput(session: string, call: string, text: string): Promise<AgentOutput | undefined>;
+  denied(record: Pick<CallRecord, "id" | "tool">): void;
+  compacted(tokens: { trigger: "auto" | "manual"; pre_tokens: number; post_tokens?: number; duration_ms?: number }): void;
+  /** What to tell a model that finished without the answer it owes, while it may still try. */
+  owedAnswer(): string | undefined;
+  interrupt(): void;
+};
+export type McpCall = { session: string; call: string; server: string; tool: string; args: Record<string, unknown>; signal: AbortSignal };
+export type McpVerdict = { allow: true; input: Record<string, unknown> } | { allow: false; reason: string };
+type Checked = { stop?: string; deny?: string; byHook?: boolean; allow?: boolean; input: Record<string, unknown>; context?: string };
+
+/**
+ * The one place a tool call is decided, for the root and every sub-agent. Forge asks over HTTP before each call it dispatches; the MCP
+ * bridge asks again when the call arrives there, and gets the same answer once.
+ */
+export class Decisions {
+  /** Hand-over reports, by the sub-agent's session. */
+  readonly reports = new Map<string, string>();
+  private readonly stops = new Map<string, string>();
+  private readonly agents = new Map<string, Agent>();
+  private compactStarted = 0;
   constructor(
     private readonly options: NormalizedOptions,
-    private readonly environment: QueryEnvironment,
+    private readonly names: ToolNames,
+    private readonly calls: CallRecords,
+    private readonly hooks: HookDispatcher,
+    private readonly host: DecisionHost,
     private readonly signal: AbortSignal,
-    private readonly transcriptPath: () => string,
-    private readonly preAuthorized?: (callId: string, input: Record<string, unknown>) => void,
-    private readonly toolOutput?: (callId: string, output: unknown) => void,
-    private readonly stopHandled?: () => void,
   ) {}
-  async start(): Promise<void> {
-    if (!Object.keys(this.options.hooks ?? {}).length) return;
-    this.server = createServer((req, res) => {
-      const controller = new AbortController();
-      this.controllers.add(controller);
-      const abort = () => controller.abort(new Error("forge disconnected the hook"));
-      req.once("aborted", abort);
-      res.once("close", abort);
-      void this.handle(req.method, req.url, req.headers.authorization, readBody(req), controller.signal)
-        .then((body) => {
-          if (!res.writableEnded) {
-            res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify(body));
-          }
-        })
-        .catch((error) => {
-          if (!res.writableEnded) {
-            res.writeHead(403, { "content-type": "application/json" });
-            // A PreToolUse URL failure is a deny, not an allow. The same closed
-            // response for other events gives them no authority to change a turn.
-            res.end(JSON.stringify({ block: true, decision: "deny", reason: error instanceof Error ? error.message : String(error) }));
-          }
-        })
-        .finally(() => {
-          this.controllers.delete(controller);
-          req.off("aborted", abort);
-          res.off("close", abort);
-        });
+
+  async answer(request: Request, requestSignal: AbortSignal): Promise<Reply> {
+    const signal = AbortSignal.any([this.signal, requestSignal]);
+    const session = String(request.session_id ?? "");
+    const agent = this.agentOf(request, session);
+    switch (request.event) {
+      case "PreToolUse": return this.preToolUse(request, session, agent, signal);
+      case "PermissionDenied": return this.permissionDenied(request, session, agent, signal);
+      case "PostToolUse": return this.postToolUse(request, session, agent, signal);
+      case "PostToolBatch": return this.postToolBatch(request, session, agent, signal);
+      case "Stop": return agent ? {} : this.stop(request, signal);
+      case "PreCompact": return this.preCompact(request, agent, signal);
+      case "SessionStart": return this.sessionStart(request, agent, signal);
+      default: throw new Error(`Unsupported hook event ${String(request.event)}`);
+    }
+  }
+  /** The bridge's question. A call forge already asked about runs once, with the input that was approved; any other is decided now. */
+  async authorize({ session, call, server, tool, args, signal }: McpCall): Promise<McpVerdict> {
+    const name = publicToolName(server, tool);
+    const known = this.calls.get(session, call);
+    if (known?.granted && known.tool.name === name && isDeepStrictEqual(known.tool.input, args)) {
+      known.granted = false;
+      return { allow: true, input: args };
+    }
+    // One `forge mcp call` inside a longer shell command: forge's own check saw only the shell line.
+    const record = { id: known?.id ?? this.calls.publicId(session, call), tool: { name, input: args, target: { server, tool }, toForge: (input: Record<string, unknown>) => input } };
+    const checked = await this.check(record, this.agents.get(session) ?? (session === this.host.rootSession() ? undefined : { id: session }), AbortSignal.any([this.signal, signal]));
+    if (checked.stop !== undefined) this.stops.set(session, checked.stop);
+    const refusal = checked.stop ?? checked.deny;
+    if (refusal !== undefined) return { allow: false, reason: refusal };
+    if (!checked.allow) return { allow: false, reason: `${name} could not be checked here. Run \`forge mcp call\` as a command of its own, not inside a longer one` };
+    return { allow: true, input: checked.input };
+  }
+
+  private async preToolUse(request: Request, session: string, agent: Agent | undefined, signal: AbortSignal): Promise<Reply> {
+    const tool = this.names.resolve(String(request.tool_name), objectInput(request.tool_input), request.mcp as McpMeta | undefined);
+    const record = this.calls.open(session, String(request.tool_use_id), tool);
+    const checked = await this.check(record, agent, signal);
+    const context = checked.context ? { additionalContext: checked.context } : {};
+    if (checked.stop !== undefined) return { continue: false, stopReason: checked.stop, hookSpecificOutput: { hookEventName: "PreToolUse", ...context } };
+    if (checked.deny !== undefined) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: checked.deny, ...context } };
+    record.tool = { ...tool, input: checked.input };
+    record.granted = tool.target !== undefined;
+    const changed = !isDeepStrictEqual(checked.input, tool.input);
+    return { hookSpecificOutput: { hookEventName: "PreToolUse", ...(checked.allow ? { permissionDecision: "allow" } : {}), ...(changed ? { updatedInput: tool.toForge(checked.input) } : {}), ...context } };
+  }
+  /** The builder's hooks, then the SDK's permission order, on the input the hooks leave. */
+  private async check(record: Pick<CallRecord, "id" | "tool">, agent: Agent | undefined, signal: AbortSignal): Promise<Checked> {
+    const { id, tool } = record;
+    const outputs = await this.hooks.run("PreToolUse", this.input("PreToolUse", agent, { tool_name: tool.name, tool_input: tool.input, tool_use_id: id }), signal, id, tool.name);
+    const hook = preToolDecision(outputs);
+    const context = hook.additionalContext;
+    if (hook.stop !== undefined) return { stop: hook.stop, input: tool.input, context };
+    if (hook.block) return { deny: hook.reason ?? "Blocked by a PreToolUse hook", byHook: true, input: tool.input, context };
+    const input = hook.updatedInput ?? tool.input;
+    const { target } = tool;
+    const decided = await decideTool(this.options, this.names, {
+      tool: { name: tool.name, input, target }, toolUseId: id, agent, signal,
+      ...(hook.allow === true ? { hook: "allow" as const } : hook.allow === false ? { hook: "ask" as const } : {}),
+      readOnlyHint: target ? this.host.readOnly(target.server, target.tool) : undefined,
     });
-    await new Promise<void>((resolve, reject) => {
-      this.server!.once("error", reject);
-      this.server!.listen(0, "127.0.0.1", resolve);
-    });
-    const address = this.server.address();
-    if (!address || typeof address === "string") throw new Error("factory hook server did not bind a port");
-    const entry = { url: `http://127.0.0.1:${address.port}/hooks`, headers: { Authorization: `Bearer ${this.token}` }, timeoutMs: 600_000 };
-    const path = join(this.environment.home, "config.json");
-    // MCP discovery writes this file just before hooks start. Re-read it so the
-    // in-memory config from environment creation cannot remove connected servers.
-    const latest = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-    Object.assign(this.environment.config, latest);
-    this.environment.config.hooks = Object.fromEntries([
-      "PreToolUse", "PermissionDenied", "PostToolUse", "PostToolBatch", "Stop", "PreCompact", "SessionStart",
-    ].map((event) => [event, [entry]]));
-    writeFileSync(path, `${JSON.stringify(this.environment.config, null, 2)}\n`, { mode: 0o600 });
-    chmodSync(path, 0o600);
+    if (decided && !decided.allow) {
+      this.host.denied({ id, tool: { ...tool, input } });
+      if (decided.interrupt) this.host.interrupt();
+      return { deny: decided.reason ?? "Permission denied", input, context };
+    }
+    return { allow: decided?.allow === true, input: decided?.updatedInput ?? input, context };
   }
-  async close(): Promise<void> {
-    for (const controller of this.controllers) controller.abort(new Error("query closed"));
-    this.controllers.clear();
-    if (this.server) await new Promise<void>((resolve) => this.server!.close(() => resolve()));
+  /** Forge's gate said no: the rule judge in `auto`, or an ask that came back refused in the modes that ask. */
+  private async permissionDenied(request: Request, session: string, agent: Agent | undefined, signal: AbortSignal): Promise<Reply> {
+    const record = this.recordOf(request, session);
+    record.granted = false;
+    this.host.denied(record);
+    if (this.options.permissionMode !== "auto") return {};
+    const { id, tool } = record;
+    const outputs = await this.hooks.run("PermissionDenied", this.input("PermissionDenied", agent, { tool_name: tool.name, tool_input: tool.input, tool_use_id: id, reason: String(request.reason ?? "") }), signal, id, tool.name);
+    this.holdStop(session, stopReason(outputs));
+    return { hookSpecificOutput: { hookEventName: "PermissionDenied", retry: retryRequested(outputs) } };
   }
-  private async handle(method: string | undefined, url: string | undefined, authorization: string | undefined, body: Promise<unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
-    if (method !== "POST" || url !== "/hooks" || !this.authorized(authorization)) throw new Error("Unauthorized factory hook request");
-    const request = await body as Record<string, unknown>;
-    const event = String(request.event ?? request.hook_event_name ?? "");
-    if (!["PreToolUse", "PermissionDenied", "PostToolUse", "PostToolBatch", "Stop", "PreCompact", "SessionStart"].includes(event)) {
-      throw new Error(`Unsupported factory hook event ${event}`);
-    }
-    const input = this.input(event, request);
-    const callbackEvent = event === "PostToolUse" && input.hook_event_name === "PostToolUseFailure" ? "PostToolUseFailure" : event;
-    const tool = toolFields(request, event);
-    const outputs = await new HookDispatcher(this.options, AbortSignal.any([this.signal, signal])).run(
-      callbackEvent as HookInput["hook_event_name"], input, tool.toolUseId, tool.matcher,
-    );
-    if (event === "PreToolUse") {
-      const decision = preToolDecision(outputs);
-      if (decision.allow && !decision.block && tool.toolUseId) this.preAuthorized?.(tool.toolUseId, decision.updatedInput ?? tool.input ?? {});
-      return decision;
-    }
-    if (event === "PermissionDenied") return denialDecision(outputs);
-    if (event === "Stop") {
-      this.stopHandled?.();
-      return stopDecision(outputs);
-    }
-    if (event === "PostToolUse") {
-      const updated = updatedToolOutput(outputs, request.tool_response ?? request.output);
-      if (updated !== (request.tool_response ?? request.output) && tool.toolUseId) this.toolOutput?.(tool.toolUseId, updated);
-      return {
-        additionalContext: contexts(outputs).join("\n") || undefined,
-        updatedToolOutput: updated,
-        ...stopDecision(outputs),
-      };
-    }
-    if (event === "PostToolBatch") return { additionalContext: contexts(outputs).join("\n") || undefined, ...stopDecision(outputs) };
-    return { additionalContext: contexts(outputs).join("\n") || undefined };
+  private async postToolUse(request: Request, session: string, agent: Agent | undefined, signal: AbortSignal): Promise<Reply> {
+    const record = this.recordOf(request, session);
+    record.granted = false;
+    const { id, tool } = record;
+    const text = String(request.tool_response ?? request.output ?? "");
+    const exit = Number(request.exit_code ?? 0);
+    const event = exit === 0 ? "PostToolUse" : "PostToolUseFailure";
+    if (tool.name === "Agent" && exit === 0) record.agent = await this.host.agentOutput(session, String(request.tool_use_id), text);
+    const outputs = await this.hooks.run(event, this.input(event, agent, {
+      tool_name: tool.name, tool_input: tool.input, tool_use_id: id, duration_ms: Number(request.duration_ms ?? 0),
+      ...(exit === 0 ? { tool_response: responseOf(record, text) } : { error: text, is_interrupt: exit === -1 }),
+    }), signal, id, tool.name);
+    this.holdStop(session, stopReason(outputs));
+    const replaced = exit === 0 ? updatedToolOutput(outputs) : undefined;
+    if (replaced) record.replaced = replaced;
+    const context = [...contexts(outputs), ...outputs.flatMap((output) => !("async" in output) && output.decision === "block" && output.reason ? [output.reason] : [])].join("\n");
+    const output = replaced ? modelText(tool.name, replaced.value) : record.agent?.handedBack ? agentText(record.agent) : undefined;
+    return { hookSpecificOutput: { hookEventName: "PostToolUse", ...(context ? { additionalContext: context } : {}), ...(output !== undefined ? { updatedToolOutput: output } : {}) } };
   }
-  private input(event: string, request: Record<string, unknown>): HookInput {
-    const tool = toolFields(request, event);
-    const input: Record<string, unknown> = {
-      ...request,
-      hook_event_name: event,
-      session_id: request.session_id ?? request.sessionId ?? "",
-      transcript_path: request.transcript_path ?? this.transcriptPath(),
-      cwd: request.cwd ?? this.options.cwd,
-      permission_mode: request.permission_mode ?? this.options.permissionMode,
-      agent_id: request.agent_id ?? request.agentId ?? request.subagent_id,
-      agent_type: request.agent_type ?? request.agentType ?? request.subagent_type ?? request.profile,
-      ...(event === "Stop" ? { stop_hook_active: request.stop_hook_active ?? request.stopHookActive ?? false } : {}),
-    };
-    if (tool.toolUseId !== undefined) input.tool_use_id = tool.toolUseId;
-    if (tool.name !== undefined) input.tool_name = tool.name;
-    if (tool.input !== undefined) input.tool_input = tool.input;
-    if (event === "PostToolUse" && Number(request.exit_code ?? request.exitCode ?? 0) !== 0) {
-      input.hook_event_name = "PostToolUseFailure";
-      input.error = String(request.tool_response ?? request.output ?? request.error ?? "Tool failed");
-      input.is_interrupt = Number(request.exit_code ?? request.exitCode) === -1;
-    }
-    if (event === "PostToolBatch") {
-      const calls = Array.isArray(request.tool_calls) ? request.tool_calls : Array.isArray(request.calls) ? request.calls : [request];
-      input.tool_calls = calls.map((call) => {
-        const fields = toolFields(call as Record<string, unknown>, "PostToolUse");
-        return { tool_name: fields.name, tool_input: fields.input, tool_use_id: fields.toolUseId, tool_response: (call as any).tool_response ?? (call as any).output };
+  private async postToolBatch(request: Request, session: string, agent: Agent | undefined, signal: AbortSignal): Promise<Reply> {
+    const calls = Array.isArray(request.tool_calls) ? request.tool_calls as Request[] : [];
+    const outputs = await this.hooks.run("PostToolBatch", this.input("PostToolBatch", agent, {
+      tool_calls: calls.map((call) => {
+        const record = this.calls.last(session, String(call.tool_use_id), "batch") ?? this.recordOf(call, session);
+        return { tool_name: record.tool.name, tool_input: record.tool.input, tool_use_id: record.id, tool_response: record.replaced ? record.replaced.value : responseOf(record, String(call.tool_response ?? "")) };
+      }),
+    }), signal);
+    const block = outputs.find((output) => !("async" in output) && output.decision === "block") as { reason?: string } | undefined;
+    const stop = this.stops.get(session) ?? stopReason(outputs) ?? (block ? block.reason ?? "Stopped by a PostToolBatch hook" : undefined);
+    this.stops.delete(session);
+    const context = contexts(outputs).join("\n");
+    return { ...(stop !== undefined ? { continue: false, stopReason: stop } : {}), ...(context ? { hookSpecificOutput: { hookEventName: "PostToolBatch", additionalContext: context } } : {}) };
+  }
+  private async stop(request: Request, signal: AbortSignal): Promise<Reply> {
+    const outputs = await this.hooks.run("Stop", this.input("Stop", undefined, { stop_hook_active: request.stop_hook_active === true }), signal);
+    const decision = stopDecision(outputs);
+    if (decision.stop !== undefined) return { continue: false, stopReason: decision.stop };
+    const owed = decision.continueWith ?? this.host.owedAnswer();
+    return owed === undefined ? {} : { decision: "block", reason: owed };
+  }
+  private async preCompact(request: Request, agent: Agent | undefined, signal: AbortSignal): Promise<Reply> {
+    if (!agent) this.compactStarted = Date.now();
+    await this.hooks.run("PreCompact", this.input("PreCompact", agent, { trigger: request.trigger === "manual" ? "manual" : "auto", custom_instructions: typeof request.custom_instructions === "string" ? request.custom_instructions : null }), signal);
+    return {};
+  }
+  private async sessionStart(request: Request, agent: Agent | undefined, signal: AbortSignal): Promise<Reply> {
+    const source = String(request.source ?? "startup");
+    // A sub-agent starting is no session start of the SDK's; its context being compacted is.
+    if (agent && source !== "compact") return {};
+    const outputs = await this.hooks.run("SessionStart", this.input("SessionStart", agent, { source }), signal);
+    if (source === "compact" && !agent) {
+      this.host.compacted({
+        trigger: request.trigger === "manual" ? "manual" : "auto", pre_tokens: Number(request.pre_tokens ?? 0),
+        ...(typeof request.post_tokens === "number" ? { post_tokens: request.post_tokens } : {}),
+        ...(this.compactStarted ? { duration_ms: Date.now() - this.compactStarted } : {}),
       });
     }
-    return input as HookInput;
+    const context = contexts(outputs).join("\n");
+    return context ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } : {};
   }
-  private authorized(supplied: string | undefined): boolean {
-    const expected = `Bearer ${this.token}`;
-    const value = supplied ?? "";
-    return value.length === expected.length && timingSafeEqual(Buffer.from(value), Buffer.from(expected));
+
+  /** The record PreToolUse opened. Forge asks about every call first, so one is missing only when this process never saw the call start. */
+  private recordOf(request: Request, session: string): CallRecord {
+    const call = String(request.tool_use_id);
+    return this.calls.get(session, call) ?? this.calls.open(session, call, this.names.resolve(String(request.tool_name), objectInput(request.tool_input), request.mcp as McpMeta | undefined));
+  }
+  /** A later event of this batch carries the stop: forge ends a turn when its batch is done, so no call is left without its result. */
+  private holdStop(session: string, reason: string | undefined): void { if (reason !== undefined && !this.stops.has(session)) this.stops.set(session, reason); }
+  private agentOf(request: Request, session: string): Agent | undefined {
+    if (typeof request.agent_id !== "string" || !request.agent_id) return undefined;
+    const agent = { id: request.agent_id, ...(typeof request.agent_type === "string" ? { type: request.agent_type } : {}) };
+    this.agents.set(session, agent);
+    return agent;
+  }
+  private input(event: HookInput["hook_event_name"], agent: Agent | undefined, fields: Record<string, unknown>): HookInput {
+    return {
+      hook_event_name: event, session_id: this.host.rootSession(), transcript_path: this.host.transcriptPath(), cwd: this.options.cwd, permission_mode: this.options.permissionMode,
+      ...(agent ? { agent_id: agent.id, ...(agent.type ? { agent_type: agent.type } : {}) } : {}),
+      ...fields,
+    } as unknown as HookInput;
   }
 }
-function toolFields(request: Record<string, unknown>, event: string): { toolUseId?: string; name?: string; input?: Record<string, unknown>; matcher?: string } {
-  const nested = request.tool && typeof request.tool === "object" && !Array.isArray(request.tool) ? request.tool as Record<string, unknown> : {};
-  const toolUseId = stringOrUndefined(request.tool_use_id ?? request.toolUseId ?? request.call_id ?? request.callId);
-  const name = stringOrUndefined(request.tool_name ?? request.toolName ?? (typeof request.tool === "string" ? request.tool : nested.name));
-  const raw = request.tool_input ?? request.toolInput ?? request.input ?? nested.input;
-  const input = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : event === "PreToolUse" ? {} : undefined;
-  return { toolUseId, name, input, matcher: name };
+/** What a PostToolUse hook reads: the tool's own shape where it has one, an MCP tool's content blocks, or text. */
+function responseOf(record: CallRecord, text: string): unknown {
+  if (record.agent) return publicAgentOutput(record.agent);
+  return record.result?.structuredContent ?? record.result?.content ?? text;
 }
-function stringOrUndefined(value: unknown): string | undefined { return typeof value === "string" ? value : value === undefined ? undefined : String(value); }
-async function readBody(req: import("node:http").IncomingMessage): Promise<unknown> {
-  let text = "";
-  for await (const chunk of req) {
-    text += chunk;
-    if (text.length > 10 * 1024 * 1024) throw new Error("Factory hook request is too large");
-  }
-  const value = text ? JSON.parse(text) : {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Factory hook request must be a JSON object");
-  return value;
-}
-export function hookSpecific(output: HookJSONOutput): Record<string, unknown> {
-  return "async" in output ? {} : output.hookSpecificOutput ?? {};
+export function publicAgentOutput({ handedBack: _handedBack, ...output }: AgentOutput): Omit<AgentOutput, "handedBack"> { return output; }
+/** The parent's model reads the report its sub-agent handed over, not the line the sub-agent happened to end on. */
+function agentText(output: AgentOutput): string { return `${output.content.map((block) => block.text).join("\n")}\n\n[agent ${output.agentId}]`; }
+/** A replaced output as the text the model reads. */
+export function modelText(tool: string, value: unknown): string {
+  if (typeof value === "string") return value;
+  if ((tool === "Glob" || tool === "Grep") && value && typeof value === "object" && !Array.isArray(value)) return searchText(tool, value as Record<string, unknown>);
+  const blocks = Array.isArray(value) ? value : value && typeof value === "object" && "content" in value ? (value as { content: unknown }).content : undefined;
+  if (Array.isArray(blocks) && blocks.every((block) => block && typeof block === "object" && (block as { type?: unknown }).type === "text")) return blocks.map((block) => String((block as { text?: unknown }).text ?? "")).join("\n");
+  return JSON.stringify(value) ?? "";
 }

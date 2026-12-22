@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { forgeEffort, normalizeOptions, systemPromptMeta, _resetWarningsForTests } from "./options.js";
+import { forgeEffort, normalizeOptions, permissionRules, systemPromptMeta, _resetWarningsForTests } from "./options.js";
 import { createQueryEnvironment } from "./environment.js";
 import { resolveForgeBinary } from "./binary.js";
 import { fakeForge } from "../tests/helpers.js";
@@ -25,6 +25,9 @@ describe("options", () => {
     expect(forgeEffort({ maxThinkingTokens: 500 })).toBe("low");
     expect(forgeEffort({ maxThinkingTokens: 10_000 })).toBe("high");
     expect(forgeEffort({ effort: "max" })).toBe("max");
+  });
+  test("forge is told only the shell commands it must never run", () => {
+    expect(permissionRules({ allowedTools: ["Bash", "Bash(npm test:*)", "Read"], disallowedTools: ["Bash", "Bash(*)", "Bash()", "Bash(rm:*)", "Bash(git push)", "mcp__a__b", "Grep"] })).toEqual({ allow: [], deny: ["Bash(rm:*)", "Bash(git push)"], ask: [] });
   });
   test("system prompt shapes", () => {
     expect(systemPromptMeta({ systemPrompt: "replace" })).toEqual({ mode: "replace", text: "replace" });

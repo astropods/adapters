@@ -59,10 +59,11 @@ export class ForgeAcpClient {
     const feature = this.initialization.agentCapabilities?._meta?.forge;
     const required = ["session-meta", "usage", "tool-identity", "permission-reason", "mcp-metadata", "resume-close", "modes", "config-options"];
     const factoryFeatures = ["tool-aliases", "http-hooks", "fork", "agents", "approval-rules"];
-    if (feature?.sdk !== 1 || [...required, ...factoryFeatures].some((name) => !feature.features?.includes(name))) {
+    const missing = feature?.sdk === 1 ? [...required, ...factoryFeatures].filter((name) => !feature.features?.includes(name)) : ["ACP SDK support"];
+    if (missing.length) {
       throw new ForgeVersionError(
         `This adapter requires forge ${this.options.forge.minimumVersion ?? MINIMUM_RELEASE} or later ` +
-          "with ACP SDK support. The installed forge did not advertise agentCapabilities._meta.forge.sdk = 1.",
+          `with every feature the SDK needs. The installed forge lacks: ${missing.join(", ")}.`,
       );
     }
     return this.initialization;
@@ -151,8 +152,8 @@ function registerProcess(client: ForgeAcpClient): void {
   const cleanup = () => {
     for (const live of LIVE) terminate(live.process, "SIGKILL");
   };
+  // Only on exit. What a signal means is the host's to say: it may be finishing its runs before it leaves.
   process.once("exit", cleanup);
-  for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, cleanup);
 }
 function terminate(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
   try {

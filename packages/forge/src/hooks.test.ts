@@ -1,39 +1,47 @@
 import { describe, expect, test } from "bun:test";
-import { HookDispatcher, contexts, denialDecision, preToolDecision, stopDecision, updatedToolOutput } from "./hooks.js";
+import { HookDispatcher, contexts, matches, preToolDecision, stopDecision, updatedToolOutput } from "./hooks.js";
 import { normalizeOptions } from "./options.js";
+import type { HookInput, HookJSONOutput } from "./types/sdk.js";
 
-describe("factory hook outputs", () => {
-  test("PreToolUse applies updates, allows, and makes a later deny win", () => {
-    expect(preToolDecision([
-      { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { safe: true }, additionalContext: "context" } },
-      { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "not allowed" } },
-    ])).toEqual({ block: true, allow: false, reason: "not allowed", updatedInput: { safe: true }, additionalContext: "context" });
+const pre = (value: Record<string, unknown>): HookJSONOutput => ({ hookSpecificOutput: { hookEventName: "PreToolUse", ...value } });
+const signal = new AbortController().signal;
+describe("hook answers", () => {
+  test("the strictest of several answers holds, whatever their order", () => {
+    const [allow, ask, deny] = [pre({ permissionDecision: "allow" }), pre({ permissionDecision: "ask" }), pre({ permissionDecision: "deny", permissionDecisionReason: "no" })];
+    expect(preToolDecision([allow, deny])).toMatchObject({ block: true, allow: false, reason: "no" });
+    expect(preToolDecision([deny, allow])).toMatchObject({ block: true, allow: false });
+    expect(preToolDecision([allow, ask]).allow).toBe(false);
+    expect(preToolDecision([ask, allow]).allow).toBe(false);
+    expect(preToolDecision([allow]).allow).toBe(true);
+    expect(preToolDecision([{ decision: "block", reason: "old form" }])).toMatchObject({ block: true, reason: "old form" });
+    expect(preToolDecision([{ continue: false, stopReason: "drain" }])).toEqual({ stop: "drain" });
+    expect(preToolDecision([])).toEqual({});
   });
-  test("an explicit ask supersedes an earlier allow", () => {
-    expect(preToolDecision([
-      { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } },
-      { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask" } },
-    ]).allow).toBe(false);
+  test("a later input replaces an earlier one, and every context is kept", () => {
+    expect(preToolDecision([pre({ updatedInput: { a: 1 }, additionalContext: "one" }), pre({ updatedInput: { a: 2 }, additionalContext: "two" })])).toEqual({ updatedInput: { a: 2 }, additionalContext: "one\ntwo" });
+    expect(contexts([{ async: true }, pre({ additionalContext: "one" }), {}])).toEqual(["one"]);
   });
-  test("denial retry, post output, and contexts use hookSpecificOutput", () => {
-    expect(denialDecision([{ hookSpecificOutput: { hookEventName: "PermissionDenied", retry: true } }])).toEqual({ retry: true });
-    expect(updatedToolOutput([{ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: { redacted: true } } }], "raw")).toEqual({ redacted: true });
-    expect(contexts([{ hookSpecificOutput: { hookEventName: "PostToolBatch", additionalContext: "notice" } }])).toEqual(["notice"]);
+  test("a replaced output can be anything but nothing", () => {
+    expect(updatedToolOutput([pre({ updatedToolOutput: "" })])).toEqual({ value: "" });
+    expect(updatedToolOutput([pre({ updatedMCPToolOutput: { a: 1 } }), pre({})])).toEqual({ value: { a: 1 } });
+    expect(updatedToolOutput([pre({})])).toBeUndefined();
   });
-  test("PreToolUse callback failure denies closed and other hooks honor onFailure", async () => {
-    const options = normalizeOptions({ hooks: {
-      PreToolUse: [{ hooks: [async () => { throw new Error("pre failed"); }] }],
-      Stop: [{ hooks: [async () => { throw new Error("stop failed"); }] }],
-      PostToolUse: [{ onFailure: "block", hooks: [async () => { throw new Error("post failed"); }] }],
-    } });
-    const input = { hook_event_name: "PreToolUse", session_id: "s", transcript_path: "t", cwd: "/tmp", tool_name: "Bash", tool_input: {}, tool_use_id: "call" } as const;
-    const denied = preToolDecision(await new HookDispatcher(options, new AbortController().signal).run("PreToolUse", input, "call", "Bash"));
-    expect(denied).toMatchObject({ block: true, allow: false, reason: "Hook PreToolUse failed: pre failed" });
-    expect(await new HookDispatcher(options, new AbortController().signal).run("Stop", { ...input, hook_event_name: "Stop", stop_hook_active: false })).toEqual([]);
-    expect(await new HookDispatcher(options, new AbortController().signal).run("PostToolUse", { ...input, hook_event_name: "PostToolUse", tool_response: "" }, "call", "Bash")).toHaveLength(1);
+  test("a Stop hook ends the turn or gives it something to go on with", () => {
+    expect(stopDecision([{ decision: "block", reason: "read this" }])).toEqual({ continueWith: "read this" });
+    expect(stopDecision([{ decision: "block", reason: "read this" }, { continue: false, stopReason: "drain" }])).toEqual({ stop: "drain" });
+    expect(stopDecision([{}])).toEqual({});
   });
-  test("Stop block continues with a reason; continue false ends the turn", () => {
-    expect(stopDecision([{ decision: "block", reason: "read the new message" }])).toEqual({ context: "read the new message" });
-    expect(stopDecision([{ continue: false, stopReason: "drain" }])).toEqual({ block: true, reason: "drain" });
+  test("a hook that throws or answers late blocks a tool, and is only logged elsewhere", async () => {
+    const broken = { hooks: [async () => { throw new Error("broken"); }] };
+    const slow = { timeout: 0.05, hooks: [() => new Promise<void>(() => {})] };
+    const run = (event: HookInput["hook_event_name"], entry: object) => new HookDispatcher(normalizeOptions({ hooks: { [event]: [entry] } })).run(event, {} as HookInput, signal, "id", "Bash");
+    expect(await run("PreToolUse", broken)).toMatchObject([{ decision: "block", reason: "PreToolUse hook failed: broken" }]);
+    expect(await run("PreToolUse", slow)).toMatchObject([{ decision: "block", reason: "PreToolUse hook failed: no answer in 0.05 s" }]);
+    expect(await run("Stop", broken)).toEqual([]);
+    expect(await run("PostToolUse", { ...broken, onFailure: "block" })).toHaveLength(1);
+  });
+  test("a plain matcher is whole names, and a pattern is a pattern", () => {
+    expect([matches("Edit", "MultiEdit"), matches("Edit|Write", "Write"), matches("*", "Any"), matches(undefined, "Any")]).toEqual([false, true, true, true]);
+    expect([matches("^mcp__(?!factory__)", "mcp__factory__bash"), matches("mcp__.*", "mcp__a__b")]).toEqual([false, true]);
   });
 });

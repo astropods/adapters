@@ -4,106 +4,88 @@ import type { Options } from "../types/options.js";
 import type { ConversationStore } from "./conversation-store.js";
 import type { ForgeAdapterConfiguration } from "./forge-adapter.js";
 
-export type WarmSession = {
-  run(conversationId: string, message: SDKUserMessage, onMessage: (message: SDKMessage) => void, model?: string, signal?: AbortSignal): Promise<SDKMessage>;
-  close(): Promise<void>;
-};
-class WarmForgeSession implements WarmSession {
+/** How long a cancelled turn may take to end before its process is given up. */
+const CANCEL_MS = 15_000;
+/** A conversation's forge process, kept between its turns. */
+class WarmForgeSession {
   private readonly query: Query;
-  private readonly messages: SDKMessage[] = [];
-  get processInitCount(): number { return this.messages.filter((message) => message.type === "system" && message.subtype === "init").length; }
-  private readonly waiting = new Set<() => void>();
-  private failure?: Error;
-  private ended = false;
-  private readonly channel: TurnChannel;
-  constructor(options: Options, _sessionId: string | undefined, private readonly onSession: (sessionId: string, model?: string) => Promise<void>) {
-    this.channel = new TurnChannel();
-    this.query = query({ prompt: this.channel.iterable(), options: { ...options, _forgeInputChannel: this.channel } });
-    void this.consume();
+  private readonly input = new TurnChannel();
+  processInitCount = 0;
+  /** Set once this process can take no more turns. */
+  ended = false;
+  constructor(options: Options, private readonly onSession: (sessionId: string) => Promise<void>) {
+    this.query = query({ prompt: this.input, options });
   }
-  async run(_conversationId: string, message: SDKUserMessage, onMessage: (message: SDKMessage) => void, model?: string, signal?: AbortSignal): Promise<SDKMessage> {
-    if (this.failure) throw this.failure;
-    if (this.ended) throw new Error("forge conversation is closed");
-    while (!this.messages.some((item) => item.type === "system" && item.subtype === "init")) {
-      if (this.failure) throw this.failure;
-      if (this.ended) throw new Error("forge conversation ended during initialization");
-      await new Promise<void>((resolve) => this.waiting.add(resolve));
-    }
-    let cursor = this.messages.length;
-    if (model) await this.query.setModel(model);
-    const abort = () => { void this.query.interrupt(); };
-    if (signal?.aborted) abort();
-    signal?.addEventListener("abort", abort, { once: true });
+  async run(message: SDKUserMessage, onMessage: (message: SDKMessage) => void, signal?: AbortSignal): Promise<SDKMessage> {
+    if (signal?.aborted) throw aborted();
+    this.input.push(message);
+    const turn = this.readTurn((update) => { if (!signal?.aborted) onMessage(update); });
+    if (!signal) return turn;
+    let cancel!: () => void;
+    let asking: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, reject) => {
+      cancel = () => {
+        const since = Date.now();
+        // Asked until it ends: a cancel can come while forge is still starting, with no turn to end yet.
+        asking = setInterval(() => {
+          void this.query.interrupt();
+          if (Date.now() - since < CANCEL_MS) return;
+          this.ended = true;
+          reject(aborted());
+        }, 50);
+      };
+    });
+    signal.addEventListener("abort", cancel, { once: true });
     try {
-      this.channel.beginTurn(message);
-      return await this.waitForResult(cursor, onMessage, signal);
-    } finally { signal?.removeEventListener("abort", abort); }
+      // The cancelled turn is read to its end, so the next one starts at its own first message.
+      const result = await Promise.race([turn, late]);
+      if (signal.aborted) throw aborted();
+      return result;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      clearInterval(asking);
+      turn.catch(() => {});
+    }
   }
   async close(): Promise<void> {
-    if (this.ended) return;
     this.ended = true;
-    this.channel.close();
-    this.query.close();
-    await this.query.return().catch(() => {});
-    this.wake();
+    this.input.close();
+    await this.query.return();
   }
-  private async waitForResult(cursor: number, onMessage: (message: SDKMessage) => void, signal?: AbortSignal): Promise<SDKMessage> {
-    for (;;) {
-      const unseen = this.messages.slice(cursor);
-      cursor = this.messages.length;
-      for (const item of unseen) {
-        onMessage(item);
-        if (item.type === "result") return item;
-      }
-      if (signal?.aborted) throw Object.assign(new Error("The conversation was aborted"), { name: "AbortError" });
-      if (this.failure) throw this.failure;
-      if (this.ended) throw new Error("forge conversation ended before a result");
-      await Promise.race([
-        new Promise<void>((resolve) => this.waiting.add(resolve)),
-        signal ? new Promise<void>((_, reject) => signal.addEventListener("abort", () => reject(Object.assign(new Error("The conversation was aborted"), { name: "AbortError" })), { once: true })) : new Promise<never>(() => {}),
-      ]);
-    }
-  }
-  private async consume(): Promise<void> {
+  private async readTurn(onMessage: (message: SDKMessage) => void): Promise<SDKMessage> {
     try {
-      for await (const message of this.query) {
-        this.messages.push(message);
-        if (message.type === "system" && message.subtype === "init") await this.onSession(message.session_id);
-        this.wake();
+      for (;;) {
+        const { value, done } = await this.query.next();
+        if (done || !value) throw new Error("The forge conversation ended before its result");
+        if (value.type === "system" && value.subtype === "init") {
+          this.processInitCount++;
+          await this.onSession(value.session_id);
+        }
+        onMessage(value);
+        if (value.type === "result") return value;
       }
-      this.ended = true;
     } catch (error) {
-      this.failure = error instanceof Error ? error : new Error(String(error));
       this.ended = true;
-    } finally { this.wake(); }
+      throw error;
+    }
   }
-  private wake(): void { for (const resolve of this.waiting) resolve(); this.waiting.clear(); }
 }
-class TurnChannel {
+function aborted(): Error { return Object.assign(new Error("The conversation was aborted"), { name: "AbortError" }); }
+class TurnChannel implements AsyncIterable<SDKUserMessage> {
   private readonly queue: SDKUserMessage[] = [];
-  private readonly waiting = new Set<() => void>();
-  ended = false;
-  beginTurn(message: SDKUserMessage): void { this.queue.push(message); this.wake(); }
-  close(): void { this.ended = true; this.wake(); }
-  iterable(): AsyncGenerator<SDKUserMessage, void> { return this.generator(); }
-  next(): Promise<IteratorResult<SDKUserMessage, void>> { return this.nextTurn(); }
-  private async *generator(): AsyncGenerator<SDKUserMessage, void> {
-    for (;;) {
-      const next = await this.nextTurn();
-      if (next.done) return;
-      yield next.value;
+  private wake?: () => void;
+  private closed = false;
+  push(message: SDKUserMessage): void { this.queue.push(message); this.wake?.(); }
+  close(): void { this.closed = true; this.wake?.(); }
+  async *[Symbol.asyncIterator](): AsyncGenerator<SDKUserMessage, void> {
+    while (!this.closed) {
+      const next = this.queue.shift();
+      if (next) yield next;
+      else await new Promise<void>((resolve) => { this.wake = resolve; });
     }
   }
-  private async nextTurn(): Promise<IteratorResult<SDKUserMessage, void>> {
-    while (!this.queue.length) {
-      if (this.ended) return { done: true, value: undefined };
-      await new Promise<void>((resolve) => this.waiting.add(resolve));
-    }
-    return { done: false, value: this.queue.shift()! };
-  }
-  private wake(): void { for (const resolve of this.waiting) resolve(); this.waiting.clear(); }
 }
-type Entry = { session: WarmSession; idle?: NodeJS.Timeout; active: number };
+type Entry = { session: WarmForgeSession; idle?: NodeJS.Timeout; active: number };
 export class SessionPool {
   private readonly entries = new Map<string, Entry>();
   private closed = false;
@@ -117,14 +99,19 @@ export class SessionPool {
   ) {
     if (!Number.isInteger(maxProcesses) || maxProcesses < 1) throw new Error("maxProcesses must be at least 1");
   }
-  async run(conversationId: string, message: SDKUserMessage, onMessage: (message: SDKMessage) => void, model?: string, signal?: AbortSignal): Promise<SDKMessage> {
+  async run(conversationId: string, message: SDKUserMessage, onMessage: (message: SDKMessage) => void, signal?: AbortSignal): Promise<SDKMessage> {
     if (this.closed) throw new Error("forge session pool is closed");
     return this.serialize(conversationId, async () => {
       const entry = await this.acquire(conversationId);
       entry.active++;
-      try { return await entry.session.run(conversationId, message, onMessage, model, signal); }
+      try { return await entry.session.run(message, onMessage, signal); }
       finally {
         entry.active--;
+        // Its transcript is kept, so the next message starts a new process that resumes it.
+        if (entry.session.ended && this.entries.get(conversationId) === entry) {
+          this.entries.delete(conversationId);
+          await entry.session.close().catch(() => {});
+        }
         this.armIdle(conversationId, entry);
         await this.evictIfNeeded(conversationId);
       }
@@ -172,17 +159,14 @@ export class SessionPool {
       ...(record ? { resume: record.sessionId } : {}),
       forge: { ...this.options.forge, sessionDir: this.sessionDir },
     };
-    const session = new WarmForgeSession({ ...options, ...(record?.model ? { model: record.model } : {}) }, record?.sessionId, async (sessionId, model) => {
-      await this.store.set(conversationId, { sessionId, model });
-    });
+    const session = new WarmForgeSession(options, (sessionId) => this.store.set(conversationId, { sessionId }));
     const entry: Entry = { session, active: 0, idle: undefined };
     this.entries.set(conversationId, entry);
     await this.evictIfNeeded(conversationId);
     return entry;
   }
   warmInitCount(conversationId: string): number {
-    const entry = this.entries.get(conversationId);
-    return entry?.session instanceof WarmForgeSession ? entry.session.processInitCount : 0;
+    return this.entries.get(conversationId)?.session.processInitCount ?? 0;
   }
   private armIdle(conversationId: string, entry: Entry): void {
     if (this.entries.get(conversationId) !== entry || entry.active > 0) return;

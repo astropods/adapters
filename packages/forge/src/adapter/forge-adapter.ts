@@ -49,7 +49,6 @@ export class ForgeAdapter implements AgentAdapter {
       span.setAttribute("langfuse.session.id", options.conversationId);
       span.setAttribute("langfuse.trace.input", prompt);
       let output = "";
-      const abort = () => { /* SessionPool owns the per-turn abort listener. */ };
       try {
         warnModelIgnored(options.model !== undefined);
         const content = await promptBlocks(prompt, options);
@@ -62,6 +61,8 @@ export class ForgeAdapter implements AgentAdapter {
         };
         const result = await this.pool.run(options.conversationId, message, (update) => {
           emitStatus(update, hooks);
+          // What a sub-agent writes is for the agent that started it, not for the person.
+          if ("parent_tool_use_id" in update && update.parent_tool_use_id) return;
           if (update.type === "stream_event" && update.event.type === "content_block_delta" && update.event.delta.type === "text_delta") {
             output += update.event.delta.text;
             hooks.onChunk(update.event.delta.text);
@@ -74,7 +75,7 @@ export class ForgeAdapter implements AgentAdapter {
               }
             }
           }
-        }, undefined, options.signal);
+        }, options.signal);
         if (options.signal?.aborted) throw abortError();
         if (result.type === "result" && result.is_error) {
           throw new Error(result.subtype === "success" ? result.result : result.errors.join("\n"));
@@ -88,7 +89,6 @@ export class ForgeAdapter implements AgentAdapter {
         span.setAttribute("langfuse.trace.output", output);
         hooks.onError(e);
       } finally {
-        options.signal?.removeEventListener("abort", abort);
         span.end();
       }
     });

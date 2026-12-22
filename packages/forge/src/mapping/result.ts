@@ -25,6 +25,13 @@ export function emptyUsage(): NonNullableUsage {
     service_tier: "standard",
   } as NonNullableUsage;
 }
+/** One call's tokens in the API's own field names. */
+export function anthropicUsage(usage: ForgeUsage) {
+  return {
+    input_tokens: usage.input, output_tokens: usage.output, cache_creation_input_tokens: usage.cache_write, cache_read_input_tokens: usage.cache_read,
+    server_tool_use: null, service_tier: null,
+  };
+}
 export function usageTotals(usages: Iterable<{ usage: ForgeUsage; model?: string }>): {
   usage: NonNullableUsage;
   modelUsage: Record<string, ModelUsage>;
@@ -57,15 +64,22 @@ export function buildResult(params: {
   sessionId: string;
   startedAt: number;
   apiMs: number;
+  /** This turn's calls. */
   usages: { usage: ForgeUsage; model?: string }[];
+  /** Every call since the query started, which the SDK's cost and per-model figures cover. */
+  all: { usage: ForgeUsage; model?: string }[];
   text: string;
   denials: { tool_name: string; tool_use_id: string; tool_input: Record<string, unknown> }[];
   budgetExceeded?: boolean;
   structuredOutput?: unknown;
+  /** The turn ended well and never gave the answer `outputFormat` asks for. */
+  unanswered?: string;
   errors?: string[];
 }): SDKResultMessage {
-  const subtype = resultSubtype(params.prompt, params.budgetExceeded);
-  const totals = usageTotals(params.usages);
+  const ended = resultSubtype(params.prompt, params.budgetExceeded);
+  const subtype = ended === "success" && params.unanswered !== undefined ? "error_max_structured_output_retries" : ended;
+  const { usage } = usageTotals(params.usages);
+  const totals = usageTotals(params.all);
   const base = {
     type: "result" as const,
     duration_ms: Date.now() - params.startedAt,
@@ -73,9 +87,9 @@ export function buildResult(params: {
     is_error: subtype !== "success",
     num_turns: params.prompt._meta?.forge?.turns ?? params.usages.length,
     stop_reason: params.prompt._meta?.forge?.status === "refusal" ? "refusal" : params.prompt.stopReason,
-    terminal_reason: terminalReason(params.prompt),
+    terminal_reason: params.budgetExceeded ? "budget_exhausted" as const : subtype === "error_max_structured_output_retries" ? "structured_output_retry_exhausted" as const : terminalReason(params.prompt),
     total_cost_usd: totals.cost,
-    usage: totals.usage,
+    usage,
     modelUsage: totals.modelUsage,
     permission_denials: params.denials,
     uuid: randomUUID(),
@@ -92,6 +106,6 @@ export function buildResult(params: {
   return {
     ...base,
     subtype,
-    errors: params.errors?.length ? params.errors : [`forge stopped with ${params.prompt._meta?.forge?.status ?? params.prompt.stopReason}`],
+    errors: params.errors?.length ? params.errors : params.unanswered !== undefined && ended === "success" ? [params.unanswered] : [`forge stopped with ${params.prompt._meta?.forge?.status ?? params.prompt.stopReason}`],
   };
 }

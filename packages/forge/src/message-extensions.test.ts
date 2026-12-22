@@ -17,11 +17,9 @@ describe("SDK 0.3.347 message extensions", () => {
     expect(error.message.usage.input_tokens).toBe(0);
     expect(assistantError("session", new Error("failed"), "message").message.id).toBe("message");
   });
-  test("compact boundaries use compact_metadata with both token counts", () => {
-    expect(compactBoundary({ sessionUpdate: "compact_boundary", _meta: { forge: { trigger: "auto", pre_tokens: 190_000, post_tokens: 20_000, duration_ms: 17 } } }, "session")).toMatchObject({
-      type: "system", subtype: "compact_boundary", session_id: "session",
-      compact_metadata: { trigger: "auto", pre_tokens: 190_000, post_tokens: 20_000, duration_ms: 17 },
+  test("compact boundaries carry both token counts", () => {
+    expect(compactBoundary("session", { trigger: "auto", pre_tokens: 190_000, post_tokens: 20_000, duration_ms: 17 })).toMatchObject({
+      type: "system", subtype: "compact_boundary", session_id: "session", compact_metadata: { trigger: "auto", pre_tokens: 190_000, post_tokens: 20_000, duration_ms: 17 },
     });
-    expect(compactBoundary({ sessionUpdate: "usage_update" }, "session")).toBeUndefined();
   });
 });

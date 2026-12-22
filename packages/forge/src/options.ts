@@ -53,12 +53,8 @@ export function normalizeOptions(input: Options = {}): NormalizedOptions {
     throw new Error("options.resumeSessionAt is not supported");
   }
   const permissionMode = input.permissionMode ?? "default";
-  if (!(permissionMode in FORGE_MODES)) throw new Error(`Unknown permissionMode: ${permissionMode}`);
-  if (permissionMode === "bypassPermissions" && input.allowDangerouslySkipPermissions !== true) {
-    throw new Error(
-      "permissionMode: 'bypassPermissions' requires allowDangerouslySkipPermissions: true",
-    );
-  }
+  if (!isPermissionMode(permissionMode)) throw new Error(`Unknown permissionMode: ${permissionMode}`);
+  requireBypassConsent(permissionMode, input);
   if (input.mcpServers?.structured_output) throw new Error("mcpServers.structured_output is reserved for adapter-owned structured output");
   if (input.outputFormat && input.outputFormat.type !== "json_schema") {
     throw new Error("Only outputFormat.type: 'json_schema' is supported");
@@ -67,6 +63,12 @@ export function normalizeOptions(input: Options = {}): NormalizedOptions {
   if (!cwd.startsWith("/")) throw new Error(`options.cwd must be absolute; got ${JSON.stringify(cwd)}`);
   return { ...input, cwd, permissionMode, forge: { ...input.forge } };
 }
+export function requireBypassConsent(mode: PermissionMode, options: Options): void {
+  if (mode === "bypassPermissions" && options.allowDangerouslySkipPermissions !== true) {
+    throw new Error("permissionMode: 'bypassPermissions' requires allowDangerouslySkipPermissions: true");
+  }
+}
+export function isPermissionMode(mode: string): mode is PermissionMode { return Object.hasOwn(FORGE_MODES, mode); }
 export function warnIgnored(name: string, value: unknown): void {
   if (value === undefined || warned.has(name)) return;
   warned.add(name);
@@ -101,9 +103,9 @@ export function systemPromptMeta(options: Options): { mode: "replace" | "append"
   if (prompt.type === "custom") return { mode: "replace", text: Array.isArray(prompt.prompt) ? prompt.prompt.join("\n\n") : prompt.prompt };
   return { mode: "append", text: prompt.append ?? "" };
 }
+/** The adapter decides every call itself (`decide.ts`). Forge is given the shell commands it must never run as well, since it reads a command more closely than a pattern can. */
 export function permissionRules(options: Options): { allow: string[]; deny: string[]; ask: string[] } {
-  const own = (rules?: string[]) => (rules ?? []).filter((r) => !r.startsWith("mcp__"));
-  return { allow: own(options.allowedTools), deny: own(options.disallowedTools), ask: [] };
+  return { allow: [], deny: (options.disallowedTools ?? []).filter((rule) => /^Bash\((?!\s*(?:\*|:\*)?\s*\)$)[\s\S]+\)$/.test(rule)), ask: [] };
 }
 export function _resetWarningsForTests(): void {
   warned.clear();

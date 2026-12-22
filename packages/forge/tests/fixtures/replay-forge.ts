@@ -1,17 +1,12 @@
 import { createInterface } from "node:readline";
+/** Answers with a fixed ACP conversation, under the session id the client asks for. */
 const lines = (await Bun.file(new URL("./recorded-acp.jsonl", import.meta.url)).text()).trim().split("\n");
+let session = "";
+const say = (line: string): void => console.log(line.replaceAll("replay-session", session));
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
-  if (request.method === "initialize") {
-    const response = JSON.parse(lines[0]);
-    const forge = response.result.agentCapabilities._meta.forge;
-    forge.features = forge.features.filter((feature: string) => feature !== "client-hooks");
-    forge.features.push("tool-aliases", "http-hooks", "fork", "agents", "approval-rules");
-    console.log(JSON.stringify(response));
-  }
-  if (request.method === "session/new") console.log(lines[1]);
-  if (request.method === "session/prompt") {
-    for (const update of lines.slice(2, -1)) console.log(update);
-    console.log(lines.at(-1));
-  }
+  session = request.params?._meta?.forge?.sessionId ?? session;
+  if (request.method === "initialize") say(lines[0]);
+  if (request.method === "session/new") say(lines[1]);
+  if (request.method === "session/prompt") lines.slice(2).forEach(say);
 }

@@ -1,3 +1,4 @@
+import { claudeToolName, forgeInput, normalizeInput } from "./mapping/tools.js";
 import type { Options } from "./types/options.js";
 
 /** Private bridge server for built-ins that forge does not implement. */
@@ -68,31 +69,73 @@ export function forgeToolConfiguration(options: Options): ForgeToolConfiguration
   };
 }
 
-/** The target identity is what hooks, permissions and SDK messages must expose. */
-export function resolvedToolName(name: string, options: Options): string {
-  if (name.startsWith("mcp__")) return name;
-  const aliases = forgeToolConfiguration(options).toolAliases;
-  const target = aliases[name];
-  return target && !name.startsWith("mcp__") ? `mcp__${target.server}__${target.tool}` : name;
+/** An adapter-hosted tool keeps its Claude name; any other MCP tool is `mcp__<server>__<tool>`. */
+export function publicToolName(server: string, tool: string): string {
+  return server === ADAPTER_TOOL_SERVER || server === "structured_output" ? tool : `mcp__${server}__${tool}`;
 }
-
-export function resolvedToolRule(rule: string, options: Options): string {
-  const separator = rule.indexOf("(");
-  const name = separator < 0 ? rule : rule.slice(0, separator);
-  return `${resolvedToolName(name, options)}${separator < 0 ? "" : rule.slice(separator)}`;
+export type McpMeta = { server: string; tool: string; arguments: Record<string, unknown> };
+export type ResolvedTool = {
+  name: string;
+  input: Record<string, unknown>;
+  /** The MCP tool the call reaches, through an alias or a `forge mcp call` command. */
+  target?: ForgeToolAlias;
+  /** Turns an input a hook or callback changed back into what forge's own tool takes. */
+  toForge(input: Record<string, unknown>): Record<string, unknown>;
+};
+/** The one mapping from the tool forge names to the tool the Claude SDK would: hooks, permissions, messages and spans all use it. */
+export class ToolNames {
+  readonly aliases: Record<string, ForgeToolAlias>;
+  constructor(options: Options) { this.aliases = forgeToolConfiguration(options).toolAliases; }
+  /** `mcp` is what forge says a Bash command reaches, when that command is one `forge mcp call`. */
+  resolve(name: string, input: Record<string, unknown>, mcp?: McpMeta): ResolvedTool {
+    const alias = Object.hasOwn(this.aliases, name) ? this.aliases[name] : undefined;
+    if (mcp && (name === "Bash" || !alias)) {
+      const { server, tool } = mcp;
+      return { name: publicToolName(server, tool), input: { ...mcp.arguments }, target: { server, tool }, toForge: (changed) => ({ command: routeCommand(server, tool, changed) }) };
+    }
+    if (alias) return { name: publicToolName(alias.server, alias.tool), input: { ...input }, target: alias, toForge: (changed) => changed };
+    return { name: claudeToolName(name), input: normalizeInput(name, input), toForge: (changed) => forgeInput(name, changed) };
+  }
+  /** A rule or a tool list may use the short name (`Bash`) of a tool that is an alias here. */
+  rule(rule: string): string {
+    const at = rule.indexOf("(");
+    const name = at < 0 ? rule : rule.slice(0, at);
+    const alias = Object.hasOwn(this.aliases, name) ? this.aliases[name] : undefined;
+    return alias ? `${publicToolName(alias.server, alias.tool)}${at < 0 ? "" : rule.slice(at)}` : rule;
+  }
 }
-
-/** B5 mapping: child definitions inherit forge's model, never a Claude model. */
-export function forgeAgents(options: Options): Record<string, Record<string, unknown>> | undefined {
+/** The MCP call a plain `forge mcp call server tool '{…}'` names, for showing it. Permission checks use what forge itself parsed. */
+export function shownMcp(name: string, input: Record<string, unknown>): McpMeta | undefined {
+  const match = name === "Bash" && typeof input.command === "string" ? /^\s*forge mcp call ([\w-]+) ([\w-]+)(?:\s+'((?:[^']|'\\'')*)')?\s*$/.exec(input.command) : null;
+  if (!match) return undefined;
+  try {
+    const args = match[3] === undefined ? {} : JSON.parse(match[3].replaceAll("'\\''", "'")) as unknown;
+    return args && typeof args === "object" && !Array.isArray(args) ? { server: match[1], tool: match[2], arguments: args as Record<string, unknown> } : undefined;
+  } catch { return undefined; }
+}
+function routeCommand(server: string, tool: string, args: Record<string, unknown>): string {
+  return `forge mcp call ${server} ${tool} '${JSON.stringify(args).replaceAll("'", `'\\''`)}'`;
+}
+/** A child definition for forge: no model, since a child runs on its parent's, tools under the names forge declares them by, and its skills in its prompt. */
+export function forgeAgents(options: Options, skillText: (name: string) => string | undefined = () => undefined): Record<string, Record<string, unknown>> | undefined {
   if (!options.agents) return undefined;
+  const { toolAliases } = forgeToolConfiguration(options);
+  const declared = (name: string): string => Object.entries(toolAliases).find(([, a]) => publicToolName(a.server, a.tool) === name || `mcp__${a.server}__${a.tool}` === name)?.[0] ?? name;
   return Object.fromEntries(Object.entries(options.agents).map(([name, definition]) => {
-    const { model: _model, tools, disallowedTools, ...rest } = definition;
+    const { description, prompt, effort, tools, disallowedTools, maxTurns, skills } = definition;
+    const loaded = (skills ?? []).map((skill) => {
+      const text = skillText(skill);
+      if (text === undefined) throw new Error(`Agent ${name} names skill ${JSON.stringify(skill)}, which options.skills and options.plugins do not provide`);
+      return `## Skill ${skill}\n\n${text}`;
+    });
     return [name, {
-      ...rest,
-      // Forge filters its model-visible alias names here, not MCP target identities.
-      // Hooks and SDK messages still expose the resolved MCP identity.
-      ...(tools ? { tools: [...new Set([...tools, "SubagentHandback"])] } : { tools: ["SubagentHandback"] }),
-      ...(disallowedTools ? { disallowedTools } : {}),
+      description,
+      prompt: [prompt, ...loaded].join("\n\n"),
+      ...(typeof effort === "string" ? { effort } : {}),
+      ...(maxTurns !== undefined ? { maxTurns } : {}),
+      // A definition with no list inherits every tool, as in the SDK.
+      ...(tools ? { tools: [...new Set([...tools.map(declared), "SubagentHandback"])] } : {}),
+      ...(disallowedTools?.length ? { disallowedTools: disallowedTools.map(declared) } : {}),
     }];
   }));
 }

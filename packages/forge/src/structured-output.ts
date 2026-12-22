@@ -4,20 +4,28 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } fr
 import type { McpSdkServerConfigWithInstance, OutputFormat } from "./types/sdk.js";
 
 export const STRUCTURED_OUTPUT_SERVER = "structured_output";
-export const STRUCTURED_OUTPUT_PROMPT =
-  "Return the final answer by calling the StructuredOutput tool on the structured_output MCP server. " +
-  "Discover its schema first, then pass the complete answer as that tool's `value` argument. Do not call it more than once.";
+const MAX_REMINDERS = 5;
+export const STRUCTURED_OUTPUT_PROMPT = "Give your final answer by calling the StructuredOutput tool once, with the complete answer as its `value`.";
 export class StructuredOutputCapture {
   readonly config?: McpSdkServerConfigWithInstance;
   private _value: unknown;
   private _error?: string;
+  private asked = 0;
   constructor(format?: OutputFormat) {
     if (format) this.config = this.makeServer(format.schema);
   }
   get value(): unknown { return this._value; }
-  beginTurn(): void { this._value = undefined; this._error = undefined; }
-  get attempted(): boolean { return this._value !== undefined || this._error !== undefined; }
-  get error(): string | undefined { return this._error; }
+  beginTurn(): void { this._value = undefined; this._error = undefined; this.asked = 0; }
+  /** Why the turn has no answer in the schema, once it has ended. */
+  get missing(): string | undefined {
+    return !this.config || this._value !== undefined ? undefined : this._error ?? "The model did not return structured output";
+  }
+  /** What to tell a model that stopped without its answer, as many times as the SDK does. */
+  reminder(): string | undefined {
+    if (this.missing === undefined || this.asked >= MAX_REMINDERS) return undefined;
+    this.asked++;
+    return `You must call the StructuredOutput tool with your final answer to finish.${this._error ? ` Your last call was refused: ${this._error}` : ""}`;
+  }
   private makeServer(schema: Record<string, unknown>): McpSdkServerConfigWithInstance {
     const instance = new McpServer({ name: STRUCTURED_OUTPUT_SERVER, version: "1.0.0" }, { capabilities: { tools: {} } });
     const validate = compile(schema);
@@ -31,7 +39,7 @@ export class StructuredOutputCapture {
     instance.server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const value = (request.params.arguments as { value?: unknown } | undefined)?.value;
       if (!validate(value)) {
-        this._error = `Structured output does not match the schema: ${validate.errors?.map((e) => `${e.instancePath} ${e.message}`).join("; ")}`;
+        this._error = `Structured output does not match the schema: ${validate.errors?.map((e) => `${e.instancePath || "value"} ${e.message}`).join("; ")}`;
         return errorResult(this._error);
       }
       this._value = value;

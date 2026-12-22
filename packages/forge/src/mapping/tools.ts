@@ -1,32 +1,11 @@
 import type { AcpUpdate } from "../acp/types.js";
 
-export type NormalizedTool = {
-  name: string;
-  input: Record<string, unknown>;
-  mcp?: { server: string; tool: string; arguments: Record<string, unknown> };
-};
+export type NormalizedTool = { name: string; input: Record<string, unknown> };
+/** The tool an update is about. Forge's own names are resolved once, where updates arrive (`ForgeQuery`), so this only reads them. */
 export function toolIdentity(update: AcpUpdate): NormalizedTool {
-  const meta = update._meta?.forge;
-  if (meta?.mcp) {
-    return {
-      name: `mcp__${meta.mcp.server}__${meta.mcp.tool}`,
-      input: { ...meta.mcp.arguments },
-      mcp: meta.mcp,
-    };
-  }
-  if (meta?.tool?.name.startsWith("mcp__")) {
-    const input = meta.tool.input ?? objectInput(update.rawInput);
-    const match = /^mcp__([^_]+)__([^_]+)$/.exec(meta.tool.name);
-    return { name: meta.tool.name, input, ...(match ? { mcp: { server: match[1]!, tool: match[2]!, arguments: input } } : {}) };
-  }
-  // Native alias metadata identifies the adapter-hosted target separately from
-  // forge's built-in dispatcher name. Hooks/messages must expose the target.
-  const alias = (meta as unknown as { resolved?: { server: string; tool: string; arguments?: Record<string, unknown> }; alias?: { server: string; tool: string; arguments?: Record<string, unknown> } } | undefined)?.resolved
-    ?? (meta as unknown as { alias?: { server: string; tool: string; arguments?: Record<string, unknown> } } | undefined)?.alias;
-  if (alias) return { name: `mcp__${alias.server}__${alias.tool}`, input: { ...(alias.arguments ?? meta?.tool?.input ?? {}) } };
-  const original = meta?.tool?.name ?? inferToolName(update);
-  const input = meta?.tool?.input ?? objectInput(update.rawInput);
-  return { name: claudeToolName(original), input: normalizeInput(original, input) };
+  const tool = update._meta?.forge?.tool;
+  const original = tool?.name ?? inferToolName(update);
+  return { name: claudeToolName(original), input: normalizeInput(original, tool?.input ?? objectInput(update.rawInput)) };
 }
 export function claudeToolName(name: string): string {
   const canonical = name.toLowerCase();
@@ -45,6 +24,12 @@ export function normalizeInput(name: string, input: Record<string, unknown>): Re
   }
   return normalized;
 }
+/** `normalizeInput` undone, for an input a hook changed. */
+export function forgeInput(name: string, input: Record<string, unknown>): Record<string, unknown> {
+  if ((name !== "Read" && name !== "Edit") || typeof input.file_path !== "string") return input;
+  const { file_path, ...rest } = input;
+  return { ...rest, path: file_path };
+}
 export function inferToolName(update: AcpUpdate): string {
   const input = objectInput(update.rawInput);
   if (update.kind === "read") return "Read";
@@ -57,26 +42,42 @@ export function objectInput(value: unknown): Record<string, unknown> {
     ? { ...(value as Record<string, unknown>) }
     : {};
 }
-export function toolRuleMatches(rule: string, toolName: string, input: Record<string, unknown>): boolean {
+/** A character that could make a command more than the one program its first words name. */
+const SHELL_SYNTAX = /[;&|<>`$()\n\r]/;
+const SEGMENTS = /(?:&&|\|\||[;|&\n\r()`]|\$\()/;
+
+/**
+ * Whether a permission rule covers a call. `Tool`, `Tool(specifier)`, `mcp__server` and `mcp__server__*` are the SDK's forms.
+ * An allow rule on a shell command covers one plain command: `Bash(npm test:*)` says nothing about what `; rm -rf x` adds to it.
+ * A deny rule covers a command when any part of it matches.
+ */
+export function toolRuleMatches(rule: string, toolName: string, input: Record<string, unknown>, kind: "allow" | "deny" = "allow"): boolean {
   const separator = rule.indexOf("(");
   const name = separator < 0 ? rule : rule.slice(0, separator);
-  if (name !== toolName) return false;
-  if (separator < 0 || !rule.endsWith(")")) return true;
+  if (name !== toolName) return separator < 0 && serverRule(name, toolName);
+  if (separator < 0) return true;
+  if (!rule.endsWith(")")) return false;
   const expected = rule.slice(separator + 1, -1);
-  if (toolName === "Bash") {
-    const command = typeof input.command === "string" ? input.command : "";
-    if (expected.endsWith(":*") || expected.endsWith(" *")) return command.startsWith(expected.slice(0, -2));
-    return globMatches(expected, command);
+  if (typeof input.command === "string") {
+    const command = input.command.trim();
+    if (kind === "allow") return !SHELL_SYNTAX.test(command) && commandMatches(expected, command);
+    return [command, ...command.split(SEGMENTS)].some((part) => commandMatches(expected, part.trim()));
   }
-  const value = input.file_path ?? input.path ?? input.pattern;
-  return globMatches(expected, String(value ?? ""));
+  return globMatches(expected, String(input.file_path ?? input.path ?? input.pattern ?? ""));
 }
-export function matchesAnyRule(
-  rules: string[] | undefined,
-  toolName: string,
-  input: Record<string, unknown>,
-): boolean {
-  return (rules ?? []).some((rule) => toolRuleMatches(rule, toolName, input));
+/** `mcp__server` and `mcp__server__*` name every tool of that server. */
+function serverRule(rule: string, toolName: string): boolean {
+  if (!rule.startsWith("mcp__")) return false;
+  const server = rule.endsWith("__*") ? rule.slice(0, -3) : rule;
+  return !server.slice(5).includes("__") && toolName.startsWith(`${server}__`);
+}
+function commandMatches(expected: string, command: string): boolean {
+  if (!expected.endsWith(":*") && !expected.endsWith(" *")) return globMatches(expected, command);
+  const prefix = expected.slice(0, -2);
+  return command === prefix || command.startsWith(`${prefix} `);
+}
+export function matchesAnyRule(rules: string[] | undefined, toolName: string, input: Record<string, unknown>, kind: "allow" | "deny" = "allow"): boolean {
+  return (rules ?? []).some((rule) => toolRuleMatches(rule, toolName, input, kind));
 }
 function globMatches(pattern: string, value: string): boolean {
   const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replaceAll("*", "[\\s\\S]*").replaceAll("?", ".");

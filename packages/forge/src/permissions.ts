@@ -3,65 +3,65 @@ import type { AcpPermissionRequest } from "./acp/types.js";
 import type { NormalizedOptions } from "./options.js";
 import type { PermissionResult } from "./types/sdk.js";
 import { matchesAnyRule, toolIdentity } from "./mapping/tools.js";
+import { RESERVED_ADAPTER_TOOLS, type ResolvedTool, type ToolNames } from "./tool-aliases.js";
+import { insideRoots } from "./search.js";
 
-export type McpGateInput = {
-  internal?: boolean;
-  server: string;
-  tool: string;
-  args: Record<string, unknown>;
-  toolUseId: string;
-  readOnlyHint?: boolean;
-  signal: AbortSignal;
-  /** Aliased/native calls have already passed PreToolUse and forge's gate. */
-  preAuthorized?: boolean | { updatedInput?: Record<string, unknown> };
-};
 export type PermissionDecision = {
   allow: boolean;
   reason?: string;
   updatedInput?: Record<string, unknown>;
   interrupt?: boolean;
   remember?: boolean;
-  retry?: boolean;
 };
-export async function gateMcpTool(options: NormalizedOptions, input: McpGateInput): Promise<PermissionDecision> {
-  const name = `mcp__${input.server}__${input.tool}`;
-  if (matchesAnyRule(options.disallowedTools, name, input.args)) {
-    return { allow: false, reason: `Tool ${name} is disallowed by disallowedTools` };
-  }
-  if (input.preAuthorized) return { allow: true, updatedInput: typeof input.preAuthorized === "object" ? input.preAuthorized.updatedInput : undefined };
-  if (input.internal && input.server === "structured_output" && input.tool === "StructuredOutput") return { allow: true };
-  const mode = options.permissionMode;
-  if (mode === "bypassPermissions" || matchesAnyRule(options.allowedTools, name, input.args)) {
-    return { allow: true };
-  }
-  if (mode === "auto") return { allow: false, reason: `Tool ${name} requires forge's auto-mode rule judge; a direct MCP bridge call has no PreToolUse decision` };
-  if (mode === "plan" && input.readOnlyHint === true) return { allow: true };
-  if (mode === "dontAsk" || mode === "plan") {
-    return { allow: false, reason: `Tool ${name} is not permitted in ${mode} mode` };
-  }
-  return askCanUseTool(options, name, input.args, {
-    toolUseID: input.toolUseId,
-    signal: input.signal,
-    title: `Run ${input.tool} on MCP server ${input.server}`,
-  });
+export type ToolRequest = {
+  tool: Pick<ResolvedTool, "name" | "input" | "target">;
+  toolUseId: string;
+  /** The sub-agent the call is from; undefined for the root. */
+  agent?: { id: string; type?: string };
+  hook?: "allow" | "ask";
+  readOnlyHint?: boolean;
+  signal: AbortSignal;
+};
+/** Adapter-hosted tools read, load or report, so they need no permission, except a search outside the session's directories. */
+function needsNone(options: NormalizedOptions, tool: ToolRequest["tool"]): boolean {
+  if (!(RESERVED_ADAPTER_TOOLS as readonly string[]).includes(tool.name)) return false;
+  return (tool.name !== "Glob" && tool.name !== "Grep") || insideRoots(options, tool.input.path);
 }
-export async function gateAcpPermission(
-  options: NormalizedOptions,
-  request: AcpPermissionRequest,
-  signal: AbortSignal,
-): Promise<PermissionDecision> {
+
+/**
+ * The SDK's permission order for one call, for the root and for every sub-agent. `undefined` leaves the call to forge's own gate:
+ * the rule judge in `auto`, or an ask that comes back to `gateAcpPermission`.
+ */
+export async function decideTool(options: NormalizedOptions, names: ToolNames, request: ToolRequest): Promise<PermissionDecision | undefined> {
+  const { tool, agent, signal } = request;
+  const covered = (rules: string[] | undefined, kind: "allow" | "deny") => matchesAnyRule(rules?.map((rule) => names.rule(rule)), tool.name, tool.input, kind);
+  const refused = outsideAgent(options, tool.name, agent, covered);
+  if (refused) return { allow: false, reason: refused };
+  if (covered(options.disallowedTools, "deny")) return { allow: false, reason: `Tool ${tool.name} is disallowed by disallowedTools` };
+  if (request.hook === "allow" || covered(options.allowedTools, "allow") || needsNone(options, tool)) return { allow: true };
+  if (options.permissionMode === "bypassPermissions") return { allow: true };
+  const ask = () => askCanUseTool(options, tool.name, tool.input, { toolUseID: request.toolUseId, signal, ...(agent ? { agentID: agent.id } : {}), title: tool.target ? `Run ${tool.target.tool} on MCP server ${tool.target.server}` : `Run ${tool.name}` });
+  if (request.hook === "ask") return ask();
+  if (options.permissionMode === "auto") return undefined;
+  if (!tool.target) return options.permissionMode === "acceptEdits" && tool.name === "Edit" && insideRoots(options, tool.input.file_path) ? { allow: true } : undefined;
+  // Forge never asks about a call it hands to an MCP server, so the modes that ask are decided here.
+  if (options.permissionMode === "plan") return request.readOnlyHint ? { allow: true } : { allow: false, reason: `Tool ${tool.name} is not permitted in plan mode` };
+  if (options.permissionMode === "dontAsk") return { allow: false, reason: `Tool ${tool.name} is not permitted in dontAsk mode` };
+  return ask();
+}
+function outsideAgent(options: NormalizedOptions, name: string, agent: ToolRequest["agent"], covered: (rules: string[] | undefined, kind: "allow" | "deny") => boolean): string | undefined {
+  if (!agent) return name === "SubagentHandback" ? "SubagentHandback is available only inside a sub-agent" : undefined;
+  if (name === "SubagentHandback") return undefined;
+  const definition = agent.type && options.agents && Object.hasOwn(options.agents, agent.type) ? options.agents[agent.type] : undefined;
+  if (!definition) return undefined;
+  if (covered(definition.disallowedTools, "deny") || (definition.tools && !covered(definition.tools, "allow"))) return `Tool ${name} is not available to the ${agent.type} agent`;
+  return undefined;
+}
+/** Forge's own ask about a tool that is not an MCP call, after its gate could not settle it. */
+export async function gateAcpPermission(options: NormalizedOptions, request: AcpPermissionRequest, signal: AbortSignal): Promise<PermissionDecision> {
   const tool = toolIdentity(request.toolCall);
-  if (matchesAnyRule(options.disallowedTools, tool.name, tool.input)) {
-    return { allow: false, reason: `Tool ${tool.name} is disallowed by disallowedTools` };
-  }
-  if (options.permissionMode === "acceptEdits" && tool.name === "Edit") return { allow: true };
-  if (options.permissionMode === "bypassPermissions" || matchesAnyRule(options.allowedTools, tool.name, tool.input)) return { allow: true };
-  if (options.permissionMode === "auto") {
-    // A5's rule judge denies definitively. Never turn that into an interactive
-    // canUseTool ask (Factory explicitly sets permissionPrompts: "none").
-    return { allow: true };
-  }
-  if (options.permissionMode === "dontAsk" || options.permissionMode === "plan" || !options.canUseTool || options.permissionPrompts === "none") {
+  // `auto` is judged by forge and never asks; an ask that arrives anyway is not one the judge allowed.
+  if (["dontAsk", "plan", "auto"].includes(options.permissionMode) || !options.canUseTool || options.permissionPrompts === "none") {
     return { allow: false, reason: `Tool ${tool.name} is not permitted in ${options.permissionMode} mode${options.permissionPrompts === "none" ? " with permissionPrompts: none" : ""}` };
   }
   const decision = await askCanUseTool(options, tool.name, tool.input, {
@@ -70,7 +70,7 @@ export async function gateAcpPermission(
     title: request.toolCall.title,
   });
   if (decision.allow && decision.updatedInput && !sameJson(decision.updatedInput, tool.input)) {
-    return { allow: false, reason: "updatedInput must be applied by a PreToolUse hook before forge's permission gate" };
+    return { allow: false, reason: "canUseTool changed the input of one of forge's own tools, which forge cannot apply; change it in a PreToolUse hook" };
   }
   return decision;
 }
@@ -78,7 +78,7 @@ export async function askCanUseTool(
   options: NormalizedOptions,
   toolName: string,
   input: Record<string, unknown>,
-  context: { toolUseID: string; signal: AbortSignal; title?: string },
+  context: { toolUseID: string; signal: AbortSignal; title?: string; agentID?: string },
 ): Promise<PermissionDecision> {
   if (!options.canUseTool || options.permissionPrompts === "none") return { allow: false, reason: "Permission denied: permission prompts are disabled or no canUseTool callback is configured" };
   const requestId = `perm_${randomUUID()}`;
@@ -109,7 +109,7 @@ export function acpOutcome(decision: PermissionDecision, canRemember: boolean): 
       outcome: "selected",
       optionId: decision.allow ? (canRemember ? "allow_always" : "allow_once") : "reject_once",
     },
-    ...(!decision.allow && decision.reason ? { _meta: { forge: { reason: decision.reason, retry: decision.retry === true } } } : {}),
+    ...(!decision.allow && decision.reason ? { _meta: { forge: { reason: decision.reason } } } : {}),
   };
 }
 function sameJson(a: unknown, b: unknown): boolean {

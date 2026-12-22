@@ -1,17 +1,17 @@
-import { query } from "../../src/index.js";
+import { context, trace } from "@opentelemetry/api";
 import { getOrCreateAstroTracerProvider } from "@astropods/adapter-core";
-import { fakeForge } from "../helpers.js";
-process.env.FAKE_FORGE_SCENARIO = "tool";
-const messages = [];
-const q = query({ prompt: "hello", options: { cwd: "/tmp", pathToForgeExecutable: fakeForge, persistSession: false } });
-let agentAtInit: { recording: boolean; traceId: string; input: unknown } | undefined;
-for await (const message of q) {
-  if (message.type === "system" && message.subtype === "init") {
-    const span = (q as any).telemetry.agent;
-    agentAtInit = { recording: span?.isRecording(), traceId: span?.spanContext().traceId, input: span?.attributes?.["input.value"] };
-  }
-  messages.push(message);
-}
+import { query } from "../../src/index.js";
+import { world } from "../helpers.js";
+
+const w = await world({ turns: [[{ text: "running it", calls: [{ id: "c1", name: "Bash", input: { command: "printf forged" } }] }, { text: "done" }]] });
+const caller = getOrCreateAstroTracerProvider()!.getTracer("caller").startSpan("caller");
+const q = query({ prompt: "hello", options: w.options({ allowedTools: ["Bash"] }) });
+const iterator = context.with(trace.setSpan(context.active(), caller), () => q[Symbol.asyncIterator]());
+const atStart = (q as any).telemetry.agent?.spanContext();
+let messages = 0;
+for (let next = await iterator.next(); !next.done; next = await iterator.next()) messages++;
+caller.end();
 await getOrCreateAstroTracerProvider()?.forceFlush();
 await getOrCreateAstroTracerProvider()?.shutdown();
-console.log(JSON.stringify({ messages: messages.length, result: messages.at(-1)?.type, agentAtInit }));
+await w.cleanup();
+console.log(JSON.stringify({ messages, traceAtStart: atStart?.traceId, caller: caller.spanContext() }));

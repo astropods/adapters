@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { BetaMessage } from "@anthropic-ai/sdk/resources/beta/messages/messages.js";
-import type { AcpPromptResult, AcpUpdate } from "./acp/types.js";
+import type { AcpPromptResult } from "./acp/types.js";
 import type { SDKAssistantMessage, SDKAssistantMessageError, SDKCompactBoundaryMessage, TerminalReason } from "./types/sdk.js";
 
 /** Map forge terminal outcomes to the SDK 0.3.347 result field. */
@@ -44,31 +44,19 @@ export function assistantError(
   return { type: "assistant", message, error: classified.code, parent_tool_use_id: null, uuid: randomUUID(), session_id: sessionId };
 }
 export function classifyModelError(error: unknown): { code: SDKAssistantMessageError; message: string } {
-  const status = typeof error === "object" && error !== null && "status" in error ? Number(error.status) : undefined;
   const message = error instanceof Error ? error.message : String(error);
+  // Forge reports a failed call as text, which starts with the status its provider answered.
+  const status = typeof error === "object" && error !== null && "status" in error ? Number(error.status) : Number(/(?:^|[\s:(])([45]\d\d)(?=[\s:)]|$)/.exec(message)?.[1] ?? NaN) || undefined;
   const code: SDKAssistantMessageError = status === 401 || status === 403 ? "authentication_failed"
     : status === 402 ? "billing_error"
       : status === 404 ? "model_not_found"
         : status === 429 ? "rate_limit"
           : status === 400 ? "invalid_request"
-            : status === 529 ? "overloaded"
-              : status !== undefined && status >= 500 ? "server_error" : "unknown";
+            : status === 529 || /overloaded/i.test(message) ? "overloaded"
+              : (status !== undefined && status >= 500) || /connection error|fetch failed|ECONNRESET|ETIMEDOUT|timed out/i.test(message) ? "server_error" : "unknown";
   return { code, message };
 }
 
-export function compactBoundary(update: AcpUpdate, sessionId: string): SDKCompactBoundaryMessage | undefined {
-  if (update.sessionUpdate !== "compact_boundary") return undefined;
-  const meta = update._meta?.forge;
-  return {
-    type: "system",
-    subtype: "compact_boundary",
-    compact_metadata: {
-      trigger: meta?.trigger ?? "auto",
-      pre_tokens: meta?.pre_tokens ?? 0,
-      ...(meta?.post_tokens !== undefined ? { post_tokens: meta.post_tokens } : {}),
-      ...(meta?.duration_ms !== undefined ? { duration_ms: meta.duration_ms } : {}),
-    },
-    uuid: randomUUID(),
-    session_id: sessionId,
-  };
+export function compactBoundary(sessionId: string, compact_metadata: SDKCompactBoundaryMessage["compact_metadata"]): SDKCompactBoundaryMessage {
+  return { type: "system", subtype: "compact_boundary", compact_metadata, uuid: randomUUID(), session_id: sessionId };
 }

@@ -1,16 +1,12 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { delimiter } from "node:path";
-import { randomUUID } from "node:crypto";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { forgeRuntimeEnvironment } from "./binary.js";
 import { forgeApprovalMode, forgeEffort } from "./options.js";
 import { providerConfig, testProviderModel } from "./provider.js";
 import { testProvider } from "./internal-test-options.js";
 import { forgeToolConfiguration } from "./tool-aliases.js";
 import type { NormalizedOptions } from "./options.js";
-import type { McpServerConfig } from "./types/sdk.js";
 
 const LINEAGE = [
   "FORGE_PARENT_SESSION",
@@ -37,50 +33,55 @@ export type QueryEnvironment = {
   root: string;
   home: string;
   sessionDir: string;
-  transcriptPath(sessionId: string): string;
   env: NodeJS.ProcessEnv;
   config: Record<string, unknown>;
-  updateMcpServers(servers: Record<string, McpServerConfig>): void;
+  /** Adds to forge's config file. */
+  configure(values: Record<string, unknown>): void;
   cleanup(): void;
 };
 export function createQueryEnvironment(options: NormalizedOptions): QueryEnvironment {
-  const ephemeral = options.persistSession === false;
+  if (!statSync(options.cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`options.cwd is not a directory: ${options.cwd}`);
   const root = mkdtempSync(join(tmpdir(), "astro-forge-"), { encoding: "utf8" });
-  chmodSync(root, 0o700);
+  removeOnExit(root);
   const home = join(root, "home");
   mkdirSync(home, { mode: 0o700 });
-  const sessionDir = ephemeral
-    ? join(root, "sessions")
-    : resolve(options.forge.sessionDir ?? join(homedir(), ".forge", "sessions"));
+  const sessionDir = options.persistSession === false ? join(root, "sessions") : resolve(options.forge.sessionDir ?? join(homedir(), ".forge", "sessions"));
   mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
-  const env = childEnvironment(options, home, sessionDir);
-  const config = configDocument(options);
   const environment: QueryEnvironment = {
-    root,
-    home,
-    sessionDir,
-    transcriptPath: (sessionId) => join(sessionDir, `${sessionId}.jsonl`),
-    env,
-    config,
-    updateMcpServers(servers) {
-      const latest = JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as Record<string, unknown>;
-      Object.assign(environment.config, latest, { mcpServers: servers });
+    root, home, sessionDir,
+    env: childEnvironment(options, home, sessionDir),
+    config: configDocument(options),
+    configure(values) {
+      Object.assign(environment.config, values);
       writeConfig(home, environment.config);
     },
     cleanup() {
-      if (ephemeral) rmSync(sessionDir, { recursive: true, force: true });
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      roots.delete(root);
     },
   };
-  writeConfig(home, config);
+  environment.configure({});
   return environment;
+}
+/** Folders of queries that never got to clean up: the process left while they ran. */
+const roots = new Set<string>();
+let exitHooked = false;
+function removeOnExit(root: string): void {
+  roots.add(root);
+  if (exitHooked) return;
+  exitHooked = true;
+  process.once("exit", () => { for (const left of roots) try { rmSync(left, { recursive: true, force: true }); } catch { /* the process is leaving */ } });
 }
 function childEnvironment(
   options: NormalizedOptions,
   home: string,
   sessionDir: string,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...(options.env ?? {}) };
+  // As in the SDK, `env` is the whole environment. Forge still needs a PATH to start and its own sign-in, so those two are carried over.
+  const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env) };
+  env.PATH ??= process.env.PATH;
+  env.GATEWAY_KEY ??= process.env.GATEWAY_KEY;
+  if (env.GATEWAY_KEY === undefined) delete env.GATEWAY_KEY;
   for (const key of [...LINEAGE, ...ANTHROPIC_KEYS]) delete env[key];
   env.FORGE_HOME = home;
   env.FORGE_SESSION_DIR = sessionDir;
@@ -113,13 +114,12 @@ function childEnvironment(
 }
 function configDocument(options: NormalizedOptions): Record<string, unknown> {
   const settings = typeof options.settings === "object" ? options.settings : undefined;
-  const approvalRules = options.permissionMode === "auto"
-    ? Object.fromEntries((["environment", "allow", "soft_deny", "hard_deny"] as const).map((key) => [key, settings?.autoMode?.[key] ?? ["$defaults"]]))
-    : undefined;
+  // Always there, so a query that changes to `auto` later is judged from its first call.
+  const rules = Object.fromEntries((["environment", "allow", "soft_deny", "hard_deny"] as const).map((key) => [key, settings?.autoMode?.[key] ?? ["$defaults"]]));
   return {
     ...providerConfig(options),
     ...forgeToolConfiguration(options),
-    approval: { mode: forgeApprovalMode(options), ...(approvalRules ? { rules: approvalRules } : {}) },
+    approval: { mode: forgeApprovalMode(options), rules },
     ...(options.forge.modules ? { modules: options.forge.modules } : {}),
     ...(settings?.autoCompactEnabled !== undefined ? { autoCompact: settings.autoCompactEnabled } : {}),
     ...(settings?.autoCompactWindow !== undefined ? { autoCompactWindow: settings.autoCompactWindow } : {}),
@@ -144,17 +144,12 @@ export function newestSessionForCwd(sessionDir: string, cwd: string): string | u
     if (!name.endsWith(".jsonl")) continue;
     try {
       const path = join(sessionDir, name);
-      const first = readFileSync(path, "utf8").split("\n", 1)[0];
-      const event = JSON.parse(first);
-      if (event.type === "session_start" && event.payload?.cwd === cwd) {
-        candidates.push({ id: name.slice(0, -6), mtime: statSync(path).mtimeMs });
-      }
+      const { type, payload } = JSON.parse(readFileSync(path, "utf8").split("\n", 1)[0]) as { type?: string; payload?: { cwd?: string; parent_session?: string } };
+      // A sub-agent's session is not a conversation to continue.
+      if (type === "session_start" && payload?.cwd === cwd && !payload.parent_session) candidates.push({ id: name.slice(0, -6), mtime: statSync(path).mtimeMs });
     } catch {
       // Incomplete transcripts cannot be selected automatically.
     }
   }
   return candidates.sort((a, b) => b.mtime - a.mtime)[0]?.id;
-}
-export function temporarySessionId(): string {
-  return randomUUID();
 }

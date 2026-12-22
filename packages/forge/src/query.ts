@@ -1,668 +1,475 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { ForgeAcpClient, terminate } from "./acp/client.js";
-import { FactoryHookServer } from "./decide.js";
-import { configureClaudeSessionEnvironment, claudeSessionLayout, type SessionTranscripts } from "./session-transcript.js";
-import { loadLocalSkills } from "./local-skills.js";
-import { forgeSpawnLimits } from "./factory-options.js";
-import { forgeAgents } from "./tool-aliases.js";
-import { reservedToolServer } from "./reserved-tools.js";
-import { assistantError, compactBoundary } from "./message-extensions.js";
-import type { AcpContentBlock, AcpPromptResult, AcpUpdate } from "./acp/types.js";
-import { AbortError, ForgeProcessError } from "./errors.js";
+import type { AcpContentBlock, AcpPermissionRequest, AcpPromptResult, AcpUpdate } from "./acp/types.js";
+import { resolveForgeBinary } from "./binary.js";
+import { CallRecords } from "./call-records.js";
+import { Decisions, FORGE_HOOK_EVENTS } from "./decide.js";
 import { createQueryEnvironment, newestSessionForCwd, type QueryEnvironment } from "./environment.js";
-import { HookDispatcher, contexts, stopDecision } from "./hooks.js";
+import { AbortError } from "./errors.js";
+import { forgeSpawnLimits } from "./factory-options.js";
+import { HookServer } from "./hook-server.js";
+import { HookDispatcher, contexts, stopReason } from "./hooks.js";
+import { loadLocalSkills, type LocalSkill } from "./local-skills.js";
+import { AgentWatcher, usageEvents } from "./mapping/agent-watcher.js";
 import { MessageAssembler, usageCost } from "./mapping/assembler.js";
-import { toolIdentity } from "./mapping/tools.js";
-import { readSessionSideUsage, readSubagentMessages } from "./mapping/subagents.js";
+import { objectInput, toolRuleMatches } from "./mapping/tools.js";
+import { EventTail, firstEvent, modelCall, sideCall, type ModelCall } from "./mapping/transcript.js";
 import { McpBackends } from "./mcp/backends.js";
 import { McpBridge } from "./mcp/bridge.js";
-import { normalizeOptions, warnModelIgnored, type NormalizedOptions } from "./options.js";
+import { assistantError, compactBoundary } from "./message-extensions.js";
+import { isPermissionMode, normalizeOptions, requireBypassConsent, warnModelIgnored, type NormalizedOptions } from "./options.js";
 import { acpOutcome, gateAcpPermission } from "./permissions.js";
-import { StructuredOutputCapture, STRUCTURED_OUTPUT_PROMPT } from "./structured-output.js";
+import { reservedToolServer } from "./reserved-tools.js";
+import { sessionTranscripts, type SessionTranscripts } from "./session-transcript.js";
+import { STRUCTURED_OUTPUT_PROMPT, STRUCTURED_OUTPUT_SERVER, StructuredOutputCapture } from "./structured-output.js";
 import { ForgeTelemetry } from "./telemetry.js";
+import { ADAPTER_TOOL_SERVER, FORGE_BUILT_IN_TOOLS, ToolNames, forgeAgents, publicToolName } from "./tool-aliases.js";
 import type { Options } from "./types/options.js";
-import type {
-  AccountInfo,
-  HookInput,
-  McpServerStatus,
-  ModelInfo,
-  Query,
-  SDKControlInitializeResponse,
-  SDKMessage,
-  SDKSystemMessage,
-  SDKUserMessage,
-} from "./types/sdk.js";
+import type { AccountInfo, HookInput, McpServerConfig, McpServerStatus, ModelInfo, Query, SDKControlInitializeResponse, SDKMessage, SDKSystemInitMessage, SDKUserMessage } from "./types/sdk.js";
+
+const OWN_SERVERS = new Set<string>([ADAPTER_TOOL_SERVER, STRUCTURED_OUTPUT_SERVER]);
 
 export function query(params: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options }): Query {
   return new ForgeQuery(params.prompt, params.options);
 }
+/** One conversation: a forge process, the loopback servers it calls back to, and the messages they add up to. Nothing is started until it is read. */
 export class ForgeQuery implements Query {
   private readonly options: NormalizedOptions;
   private readonly controller: AbortController;
-  private readonly queue: SDKMessage[] = [];
-  private readonly wake = new Set<() => void>();
-  private readonly environment: QueryEnvironment;
-  private readonly assembler: MessageAssembler;
+  /** Ends every hook, permission callback and tool call still running when the query does. */
+  private readonly work = new AbortController();
+  private readonly names: ToolNames;
+  private readonly calls = new CallRecords();
+  private readonly skills: LocalSkill[];
   private readonly structured: StructuredOutputCapture;
+  private readonly assembler: MessageAssembler;
   private readonly telemetry = new ForgeTelemetry();
-  private readonly startedAt = Date.now();
-  private readonly permissionController = new AbortController();
+  private readonly hooks: HookDispatcher;
+  private readonly decisions: Decisions;
+  private readonly bridge: McpBridge;
+  private readonly hookServer: HookServer;
+  private environment?: QueryEnvironment;
+  private transcripts?: SessionTranscripts;
   private client?: ForgeAcpClient;
-  private bridge?: McpBridge;
-  private hooks?: HookDispatcher;
-  private factoryHooks?: FactoryHookServer;
-  private transcripts: SessionTranscripts;
-  private runner?: Promise<void>;
-  private initPromise?: Promise<SDKSystemMessage>;
-  private inputQueue: SDKUserMessage[] = [];
+  private agents?: AgentWatcher;
+  private side?: EventTail;
+  private servers?: Promise<[Record<string, McpServerConfig>, { url: string }]>;
+  private init?: SDKSystemInitMessage;
+
+  private readonly output: SDKMessage[] = [];
+  private readonly input: SDKUserMessage[] = [];
+  private readonly waiting = new Set<() => void>();
   private inputDone = false;
-  private promptResult?: AcpPromptResult;
-  private promptError?: Error;
-  private cost = 0;
-  private budgetExceeded = false;
-  private interrupted = false;
-  private done = false;
+  private runner?: Promise<void>;
+  private updates: Promise<void> = Promise.resolve();
+  private cleanup?: Promise<void>;
   private failure?: Error;
+  private done = false;
   private closing = false;
-  private cleanupPromise?: Promise<void>;
-  private currentPrompt = "";
-  private sessionStartContext?: string;
-  private externalStream?: AsyncIterator<SDKUserMessage>;
-  private internalNextInput?: () => Promise<IteratorResult<SDKUserMessage, void>>;
-  private streamedInputPromise?: Promise<void>;
-  constructor(
-    prompt: string | AsyncIterable<SDKUserMessage>,
-    options: Options = {},
-  ) {
+  /** The turn forge is running, and whether something here has asked it to end. */
+  private turn?: { interrupted: boolean; overBudget: boolean };
+  private cost = 0;
+  private compacting = false;
+
+  constructor(prompt: string | AsyncIterable<SDKUserMessage>, options: Options = {}) {
     this.options = normalizeOptions(options);
     this.controller = options.abortController ?? new AbortController();
-    this.environment = createQueryEnvironment(this.options);
-    this.transcripts = claudeSessionLayout(this.options, this.environment);
-    configureClaudeSessionEnvironment(this.options, this.environment, this.transcripts);
-    this.environment.config = {
-      ...this.environment.config,
-      ...(forgeAgents(this.options) ? { agents: forgeAgents(this.options) } : {}),
-      ...(forgeSpawnLimits(this.options) ? { spawn: forgeSpawnLimits(this.options) } : {}),
-    };
-    // FactoryHookServer starts after MCP discovery has written its servers; give
-    // it an atomic config writer so neither integration can erase the other.
-    this.writeForgeConfig();
-    const structured = new StructuredOutputCapture(this.options.outputFormat);
-    this.structured = structured;
-    const servers = { ...this.options.mcpServers };
-    const skills = loadLocalSkills(this.options);
-    this.localSkills = skills;
-    const skillByName = new Map(skills.flatMap((skill) => [[skill.qualified, skill], [skill.name, skill]] as const));
-    let handbackRecorder: ((message: string) => void) | undefined;
-    let handbackSession = "";
-    const reserved = reservedToolServer(this.options, {
-      loadSkill: (name) => skillByName.get(name)?.text,
-      handback: (message) => { handbackRecorder?.(message); },
-    });
-    if (reserved) servers[reserved.name] = reserved;
-    if (structured.config) servers[structured.config.name] = structured.config;
-    const backends = new McpBackends(servers);
-    this.bridge = new McpBridge(this.options, this.environment, backends, ({ callId }) => this.preAuthorizedCalls.has(callId)
-      ? { updatedInput: this.hookUpdatedInputs.get(callId) }
-      : false);
-    this.bridge.onResult = (_session, call, result, updatedInput, permissionDenied) => {
-      if (updatedInput) this.updatedToolInputs.set(call, updatedInput);
-      if (permissionDenied) this.permissionDeniedCalls.add(call);
-    };
-    this.bridge.onHandback = (agentId, message) => {
-      this.handbacks.set(agentId, message);
-      handbackSession = agentId;
-      handbackRecorder = (value) => { if (value === message && handbackSession === agentId) this.handbacks.set(agentId, value); };
-    };
+    this.names = new ToolNames(this.options);
+    this.skills = loadLocalSkills(this.options);
+    this.structured = new StructuredOutputCapture(this.options.outputFormat);
     this.assembler = new MessageAssembler(this.options);
-    const channel = (options as any)._forgeInputChannel as { next(): Promise<IteratorResult<SDKUserMessage, void>>; ended: boolean } | undefined;
-    if (channel) {
-      this.internalNextInput = () => channel.next();
-      this.inputDone = false;
-    }
+    this.hooks = new HookDispatcher(this.options);
+    const servers = { ...this.options.mcpServers };
+    const hosted = reservedToolServer(this.options, { loadSkill: (name) => this.skillText(name), skills: this.skills, forge: () => resolveForgeBinary(this.options) });
+    if (hosted) servers[hosted.name] = hosted;
+    if (this.structured.config) servers[this.structured.config.name] = this.structured.config;
+    this.decisions = new Decisions(this.options, this.names, this.calls, this.hooks, {
+      rootSession: () => this.client?.sessionId ?? "",
+      transcriptPath: () => this.transcriptPath(),
+      readOnly: (server, tool) => this.bridge.backends.get(server)?.tools.find((entry) => entry.name === tool)?.annotations?.readOnlyHint,
+      agentOutput: async (session, call, text) => this.agents?.output(session, call, text),
+      denied: (record) => this.assembler.deny(record),
+      compacted: (tokens) => this.emit(compactBoundary(this.client?.sessionId ?? "", tokens)),
+      owedAnswer: () => this.turn?.overBudget ? undefined : this.structured.reminder(),
+      interrupt: () => { void this.interrupt(); },
+    }, this.work.signal);
+    this.hookServer = new HookServer((request, signal) => this.decisions.answer(request, signal));
+    this.bridge = new McpBridge(new McpBackends(servers), {
+      authorize: (call) => this.decisions.authorize(call),
+      answered: ({ session, call, server, tool, args }, result) => {
+        const name = publicToolName(server, tool);
+        const record = this.calls.get(session, call);
+        if (record?.tool.name === name) record.result = result;
+        if (name === "SubagentHandback" && !result.isError) this.decisions.reports.set(session, String(args.message ?? ""));
+      },
+      hidden: (server, tool) => (this.options.disallowedTools ?? []).some((rule) => !rule.includes("(") && toolRuleMatches(this.names.rule(rule), publicToolName(server, tool), {}, "deny")),
+    });
     if (typeof prompt === "string") {
-      this.inputQueue.push(userPrompt(prompt));
+      this.input.push(userPrompt(prompt));
       this.inputDone = true;
-    } else if (!this.internalNextInput) {
-      this.externalStream = prompt[Symbol.asyncIterator]();
-      void this.consumeExternalStream();
-    }
-    this.controller.signal.addEventListener("abort", () => {
-      this.permissionController.abort(this.controller.signal.reason);
-      this.client?.interrupt();
-      void this.closeResources();
-    }, { once: true });
+    } else void this.readInput(prompt).catch((error: unknown) => this.fail(error)).finally(() => { this.inputDone = true; this.wake(); });
+    this.controller.signal.addEventListener("abort", this.onAbort, { once: true });
   }
-  [Symbol.asyncIterator](): AsyncGenerator<SDKMessage, void> { return this; }
+
+  [Symbol.asyncIterator](): AsyncGenerator<SDKMessage, void> {
+    if (!this.runner && !this.closing) this.telemetry.open();
+    return this;
+  }
   async next(): Promise<IteratorResult<SDKMessage, void>> {
-    if (this.closing && !this.queue.length) {
-      await this.cleanupPromise;
-      return { done: true, value: undefined };
-    }
-    if (!this.runner) this.runner = this.run().catch((error) => { this.failure = error; this.done = true; this.poke(); });
-    while (!this.queue.length) {
+    this.run();
+    for (;;) {
+      const message = this.output.shift();
+      if (message) return { done: false, value: message };
       if (this.done) {
-        if (this.failure) throw this.failure;
+        const { failure } = this;
+        this.failure = undefined;
+        if (failure) throw failure;
         return { done: true, value: undefined };
       }
-      await new Promise<void>((resolve) => { this.wake.add(resolve); });
-      this.wake.clear();
+      await this.change();
     }
-    return { done: false, value: this.queue.shift()! };
   }
   async return(): Promise<IteratorResult<SDKMessage, void>> {
     this.close();
-    await Promise.race([this.runner?.catch(() => {}), this.cleanupPromise]);
-    await this.cleanupPromise;
+    await this.runner;
+    this.output.length = 0;
+    this.failure = undefined;
     return { done: true, value: undefined };
   }
   async throw(error?: unknown): Promise<IteratorResult<SDKMessage, void>> {
-    this.failure = error instanceof Error ? error : new Error(String(error));
-    this.close();
-    throw this.failure;
+    await this.return();
+    throw error;
   }
+  /** Ends the turn that is running. The conversation stays open for the next message, as in the SDK. */
   async interrupt(): Promise<undefined> {
+    if (!this.turn) return undefined;
+    this.turn.interrupted = true;
     this.client?.interrupt();
-    this.interrupted = true;
-    this.controller.abort(new AbortError());
-    this.inputDone = true;
-    this.poke();
     return undefined;
   }
   async setPermissionMode(mode: Parameters<Query["setPermissionMode"]>[0]): Promise<void> {
+    if (!isPermissionMode(mode)) throw new Error(`Unknown permissionMode: ${String(mode)}`);
+    requireBypassConsent(mode, this.options);
+    await this.started();
+    await this.client!.setMode(mode);
     this.options.permissionMode = mode;
-    await this.ensureStarted();
-    await this.client?.setMode(mode);
   }
-  async setModel(model?: string): Promise<void> {
-    warnModelIgnored(model !== undefined);
-  }
+  async setModel(model?: string): Promise<void> { warnModelIgnored(model !== undefined); }
   async setMaxThinkingTokens(maxThinkingTokens: number | null): Promise<void> {
-    await this.ensureStarted();
+    await this.started();
     this.options.maxThinkingTokens = maxThinkingTokens ?? undefined;
-    const effort = maxThinkingTokens === null ? "auto" : maxThinkingTokens <= 0 ? "off" : maxThinkingTokens <= 2_000 ? "low" : maxThinkingTokens <= 8_000 ? "medium" : maxThinkingTokens <= 24_000 ? "high" : maxThinkingTokens <= 64_000 ? "xhigh" : "max";
-    await this.client?.setEffort(effort);
+    const tokens = maxThinkingTokens;
+    await this.client!.setEffort(tokens === null ? "auto" : tokens <= 0 ? "off" : tokens <= 2_000 ? "low" : tokens <= 8_000 ? "medium" : tokens <= 24_000 ? "high" : tokens <= 64_000 ? "xhigh" : "max");
   }
   async initializationResult(): Promise<SDKControlInitializeResponse> {
-    const init = await this.initializationMessage();
-    return { commands: [], agents: [], output_style: "default", available_output_styles: ["default"], models: await this.supportedModels(), account: await this.accountInfo(), ...({ system: init } as any) };
+    await this.started();
+    return { commands: [], agents: [], output_style: "default", available_output_styles: ["default"], models: await this.supportedModels(), account: await this.accountInfo() };
   }
   async supportedModels(): Promise<ModelInfo[]> {
     return [{ value: "auto", displayName: "Auto", description: "Forge chooses the model", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] }];
   }
   async supportedCommands(): Promise<[]> { return []; }
   async mcpServerStatus(): Promise<McpServerStatus[]> {
-    await this.ensureStarted();
-    return this.bridge?.backends.statuses ?? [];
+    await this.started();
+    return this.serverStatuses();
   }
-  async accountInfo(): Promise<AccountInfo> {
-    return { apiKeySource: "none", tokenSource: "forge", apiProvider: "gateway" };
-  }
-  rewindFiles(): Promise<never> { return Promise.reject(this.unsupported("rewindFiles")); }
-  setMcpServers(): Promise<never> { return Promise.reject(this.unsupported("setMcpServers")); }
-  reconnectMcpServer(): Promise<never> { return Promise.reject(this.unsupported("reconnectMcpServer")); }
-  toggleMcpServer(): Promise<never> { return Promise.reject(this.unsupported("toggleMcpServer")); }
-  async streamInput(stream: AsyncIterable<SDKUserMessage>): Promise<void> {
-    if (this.streamedInputPromise) await this.streamedInputPromise;
-    this.streamedInputPromise = (async () => {
-      for await (const message of stream) {
-        this.inputQueue.push(message);
-        this.poke();
-      }
-      this.inputDone = true;
-    })();
-    await this.streamedInputPromise;
-  }
-  async [Symbol.asyncDispose](): Promise<void> {
-    this.close();
-    await this.runner?.catch(() => {});
-  }
+  async accountInfo(): Promise<AccountInfo> { return { apiKeySource: "none", tokenSource: "forge", apiProvider: "gateway" }; }
+  rewindFiles(): Promise<never> { return unsupported("rewindFiles"); }
+  setMcpServers(): Promise<never> { return unsupported("setMcpServers"); }
+  reconnectMcpServer(): Promise<never> { return unsupported("reconnectMcpServer"); }
+  toggleMcpServer(): Promise<never> { return unsupported("toggleMcpServer"); }
+  async streamInput(stream: AsyncIterable<SDKUserMessage>): Promise<void> { await this.readInput(stream); }
+  async [Symbol.asyncDispose](): Promise<void> { await this.return(); }
   close(): void {
     if (this.closing) return;
     this.closing = true;
-    this.client?.interrupt();
+    this.input.length = 0;
     this.inputDone = true;
-    this.inputQueue.length = 0;
-    void this.closeResources().finally(() => {
-      this.done = true;
-      this.poke();
-    });
+    this.work.abort(new AbortError());
+    const released = this.release();
+    this.runner ??= released.finally(() => this.finish());
+    this.wake();
   }
-  private async ensureStarted(): Promise<void> {
-    if (!this.runner) this.runner = this.run().catch((error) => { this.failure = error; this.done = true; this.poke(); });
-    while (!this.client?.sessionId && !this.failure && !this.done) await delay(5);
-    if (this.failure) throw this.failure;
-  }
-  private async run(): Promise<void> {
-    try {
-      this.hooks = new HookDispatcher(this.options, this.permissionController.signal);
-      await this.bridge!.start();
-      this.factoryHooks = new FactoryHookServer(this.options, this.environment, this.permissionController.signal,
-        () => this.client?.sessionId ? this.transcripts.path(this.client.sessionId) : "",
-        (callId, input) => {
-          this.preAuthorizedCalls.add(callId);
-          this.hookUpdatedInputs.set(callId, input);
-        },
-        (callId, output) => { this.hookToolOutputs.set(callId, output); },
-        () => { this.httpStopHandled = true; });
-      await this.factoryHooks.start();
-      // Forge interpolates these for its in-process alias transport too. Explicit
-      // root values keep placeholders out of hook/bridge correlation headers.
-      this.environment.env.FORGE_AGENT_PROFILE ??= "root";
-      this.environment.env.FORGE_FROM ??= "";
-      this.client = new ForgeAcpClient(this.options, this.environment, {
-        update: (update) => this.onUpdate(update),
-        permission: async (request) => {
-          const decision = await gateAcpPermission(this.options, request, this.permissionController.signal);
-          if (decision.allow && request.toolCall.toolCallId) this.preAuthorizedCalls.add(request.toolCall.toolCallId);
-          if (!decision.allow) this.assembler.recordDenial(request.toolCall);
-          if (decision.interrupt) this.client?.interrupt();
-          return acpOutcome(decision, decision.remember === true && request.options.some((option) => option.optionId === "allow_always"));
-        },
-      });
-      await this.client.initialize();
-      const resume = this.options.resume ?? (this.options.continue ? newestSessionForCwd(this.environment.sessionDir, this.options.cwd) : undefined);
-      if (resume && this.options.forkSession && !this.options.sessionId) throw new Error("options.forkSession with options.resume requires options.sessionId");
-      if (this.options.sessionId && !resume && this.options.forkSession) throw new Error("options.forkSession requires options.resume");
-      const targetSession = this.options.sessionId;
-      if (targetSession) this.transcripts.prepare(targetSession, resume, this.options.forkSession === true);
-      const sessionId = resume && !this.options.forkSession
-        ? (await this.client.resumeSession(resume), targetSession ?? resume)
-        : await this.client.newSession(targetSession, this.options.forkSession ? resume : undefined);
-      if (targetSession && sessionId !== targetSession) throw new Error(`forge returned ${sessionId} instead of requested session ${targetSession}`);
-      if (targetSession && !resume) this.transcripts.prepare(targetSession);
-      this.assembler.setSession(sessionId);
-      // The AGENT span exists before init is exposed: Factory resolves its trace URL
-      // from that message, before the first model chunk arrives.
-      this.telemetry.start("");
-      this.telemetry.setSession(sessionId);
-      this.telemetry.setModel("auto");
-      const init = await this.initializationMessage();
-      this.emit(init);
-      // SessionStart is emitted by forge over HTTP (startup/resume/compact). The
-      // local callback remains for non-tool SDK events only, so do not duplicate it here.
-      for (;;) {
-        const next = await this.nextInput();
-        if (!next) {
-          if (this.closing) break;
-          if (this.internalNextInput) {
-            if ((this.options as any)._forgeInputChannel?.ended) break;
-            continue;
-          }
-          break;
-        }
-        this.currentPrompt = promptText(next);
-        this.telemetry.beginIteration();
-        this.telemetry.setInput(this.currentPrompt);
-        await this.runPrompt(next);
-        this.telemetry.end();
-        if (!channelActive(this.options) && this.inputDone && this.inputQueue.length === 0) break;
-        if (channelActive(this.options) && (this.options as any)._forgeInputChannel?.ended) break;
-      }
-      await this.hooks.run("SessionEnd", this.hookInput("SessionEnd", { reason: "other" }) as HookInput);
-    } catch (error) {
-      if (this.interrupted) {
-        this.emit(this.assembler.result({ stopReason: "cancelled", _meta: { forge: { status: "cancelled" } } }, Date.now(), 0, false));
-        this.promptResult = { stopReason: "cancelled", _meta: { forge: { status: "cancelled" } } };
-      } else this.failure = this.controller.signal.aborted ? new AbortError() : error instanceof Error ? error : new Error(String(error));
-      this.telemetry.end(this.failure);
-    } finally {
-      await this.closeResources();
-      this.done = true;
-      this.poke();
-    }
-  }
-  private async runPrompt(input: SDKUserMessage): Promise<void> {
-    const promptStarted = Date.now();
-    this.promptResult = undefined;
-    this.promptError = undefined;
-    this.assembler.beginTurn();
-    this.budgetExceeded = false;
-    this.structured.beginTurn();
-    const blocked = await this.hooks!.run("UserPromptSubmit", this.hookInput("UserPromptSubmit", { prompt: this.currentPrompt }) as HookInput);
-    if (blocked.some((output) => !("async" in output) && (output.decision === "block" || output.continue === false))) {
-      this.promptResult = { stopReason: "end_turn", _meta: { forge: { status: "error" } } };
-      this.emit(this.assembler.result(this.promptResult, promptStarted, Date.now() - promptStarted, false, undefined, ["Prompt blocked by UserPromptSubmit hook"]));
-      return;
-    }
-    const additions = [this.sessionStartContext, contexts(blocked).join("\n") || undefined, this.options.outputFormat ? STRUCTURED_OUTPUT_PROMPT : undefined].filter((value): value is string => !!value);
-    this.sessionStartContext = undefined;
-    const prompt = toAcpPrompt(input, additions.join("\n\n") || undefined);
-    this.httpStopHandled = false;
-    await this.awaitPrompt(this.client!.prompt(prompt));
-    let rpcError: string | undefined;
-    let stopHookActive = false;
-    for (let stopAttempts = 0; stopAttempts < 32; stopAttempts++) {
-      if (this.httpStopHandled) {
-        this.httpStopHandled = false;
-        break;
-      }
-      await this.drainUpdates();
-      const stopped = await this.hooks!.run("Stop", this.hookInput("Stop", { stop_hook_active: stopHookActive }) as HookInput);
-      const decision = stopDecision(stopped);
-      if (decision.block) {
-        this.promptResult = { stopReason: "end_turn", _meta: { forge: { status: "hook_stopped", terminal_reason: "hook_stopped", reason: decision.reason } } };
-        break;
-      }
-      if (!decision.context) break;
-      stopHookActive = true;
-      this.assembler.beginContinuation();
-      await this.awaitPrompt(this.client!.prompt([{ type: "text", text: `<hook>\n${decision.context}\n</hook>` }]));
-    }
-    const promptFailure = this.promptError as unknown;
-    if (promptFailure) {
-      const code = (promptFailure as { code?: number }).code;
-      if (code === -32603 && this.client!.peer.process.exitCode === null) {
-        rpcError = promptFailure instanceof Error ? promptFailure.message : String(promptFailure);
-        this.emit(assistantError(this.client!.sessionId!, promptFailure));
-        this.promptResult = { stopReason: "end_turn", _meta: { forge: { status: "error" } } };
-      } else throw promptFailure;
-    }
-    if (this.controller.signal.aborted) throw new AbortError();
-    await this.drainUpdates();
-    await this.projectRootSideUsage();
-    this.enforceBudget();
-    // An Agent's terminal ACP update can precede its child's durable report. Let
-    // the child reader finish before usage and the final result freeze.
-    await this.waitForAgentResults();
-    const resultMessage = this.assembler.result(this.promptResult!, promptStarted, Date.now() - promptStarted, this.budgetExceeded, this.structured.value, rpcError ? [rpcError] : undefined);
-    let finalMessage = resultMessage;
-    if (this.options.outputFormat && this.structured.value === undefined && resultMessage.type === "result" && resultMessage.subtype === "success") {
-      const { result: _result, structured_output: _structured, ...rest } = resultMessage as any;
-      finalMessage = { ...rest, subtype: "error_max_structured_output_retries", is_error: true, errors: [this.structured.error ?? "The model did not return valid structured output"] };
-    }
-    await this.drainUpdates();
-    this.emit(finalMessage);
-  }
-  private async drainUpdates(): Promise<void> {
-    while (this.processingUpdate || this.pendingUpdates.length) await delay(1);
-  }
-  private async awaitPrompt(pending: Promise<AcpPromptResult>): Promise<void> {
-    const settled = await pending.then(
-      (result) => ({ result, error: undefined }),
-      (error: unknown) => ({ result: undefined, error }),
-    );
-    // Do not clear a previous prompt's result here. ACP can deliver the next
-    // prompt's updates before this promise callback runs; settlement is local.
-    this.promptResult = settled.result;
-    this.promptError = settled.error instanceof Error ? settled.error : settled.error === undefined ? undefined : new Error(String(settled.error));
-    this.poke();
-    if (!this.promptResult && !this.promptError) {
-      const client = this.client;
-      if (client && client.peer.process.exitCode !== null) {
-        throw new ForgeProcessError("forge exited mid-turn", client.peer.process.exitCode, client.peer.stderr);
-      }
-      throw new Error("forge returned neither a prompt result nor an error");
-    }
-  }
-  private onUpdate(update: AcpUpdate): void {
-    if (this.processingUpdate) {
-      this.pendingUpdates.push(update);
-      return;
-    }
-    this.processingUpdate = true;
-    void this.processUpdate(update).catch((error) => {
-      this.failure = error instanceof Error ? error : new Error(String(error));
-      this.poke();
-    }).finally(() => {
-      this.processingUpdate = false;
-      const next = this.pendingUpdates.shift();
-      if (next) this.onUpdate(next);
-    });
-  }
-  private processingUpdate = false;
-  private readonly pendingUpdates: AcpUpdate[] = [];
-  private async processUpdate(update: AcpUpdate): Promise<void> {
-    const compact = compactBoundary(update, this.client?.sessionId ?? "");
-    if (compact) {
-      this.emit(compact);
-      return;
-    }
-    this.telemetry.update(update);
-    const meta = update._meta?.forge;
-    const id = update.toolCallId ?? "";
-    if (update.sessionUpdate === "tool_call" && id) {
-      this.lastToolUpdates.set(id, { ...update, _meta: { ...update._meta, forge: { ...update._meta?.forge, tool: update._meta?.forge?.tool ? { ...update._meta.forge.tool, name: toolIdentity(update).name } : update._meta?.forge?.tool } } });
-      this.toolStartedAt.set(id, Date.now());
-      if (toolIdentity(update).name === "Agent") this.trackAgent(id);
-    }
-    const started = id ? this.lastToolUpdates.get(id) : undefined;
-    const isTerminal = update.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed");
-    const result = isTerminal && (meta?.mcp || (started && toolIdentity(started).mcp))
-      ? this.hookToolOutputs.has(id) ? this.hookToolOutputs.get(id) : this.bridge?.takeResult(this.client?.sessionId ?? "", id)
-      : undefined;
-    if (isTerminal && typeof result === "object" && result !== null && "isError" in result && result.isError && started && this.permissionDeniedCalls.has(id)) this.assembler.recordDenial(started);
-    if (isTerminal && started && toolIdentity(started).name === "Agent") {
-      this.completedAgentCalls.add(id);
-      this.trackAgent(id, update);
-    }
-    if (update.sessionUpdate === "usage_update") {
-      this.cost += usageCost(update);
-      this.enforceBudget();
-    }
-    const updated = id && started ? this.bridge?.takeUpdatedInput(this.client?.sessionId ?? "", id) : undefined;
-    if (updated && started) {
-      this.updatedToolInputs.set(id, updated);
-      if (started._meta?.forge?.mcp) started._meta.forge.mcp.arguments = updated;
-      if (started._meta?.forge?.tool) started._meta.forge.tool.input = updated;
-    }
-    const corrections = updated ? this.assembler.updateToolInput(id, updated) : [];
-    const messages = isTerminal && started && toolIdentity(started).name === "Agent"
-      ? []
-      : this.assembler.update(update, result);
-    messages.unshift(...corrections);
-    for (const message of messages) {
-      this.telemetry.finish(message);
-      this.emit(message);
-    }
-  }
-  private enforceBudget(): void {
-    if (this.options.maxBudgetUsd !== undefined && this.cost >= this.options.maxBudgetUsd && !this.budgetExceeded) {
-      this.budgetExceeded = true;
-      this.client?.interrupt();
-    }
-  }
-  private async waitForAgentResults(): Promise<void> {
-    while (this.agentPolls.size && !this.closing) {
-      await Promise.allSettled([...this.agentPolls.values()]);
-    }
-  }
-  private async projectRootSideUsage(): Promise<void> {
-    const sessionId = this.client?.sessionId;
-    if (!sessionId) return;
-    const projected = await readSessionSideUsage(this.environment.sessionDir, sessionId, this.rootSideCursor, this.options.includePartialMessages);
-    this.rootSideCursor = Math.max(this.rootSideCursor, projected.lastSeq);
-    this.assembler.addExternalUsage(projected.usages);
-    this.cost += projected.cost;
-    for (const message of projected.messages) this.emit(message);
-  }
-  private trackAgent(callId: string, terminal?: AcpUpdate): void {
-    if (this.agentPolls.has(callId)) return;
-    const poll = (async () => {
-      let final = false;
-      let terminalSeen = terminal !== undefined;
-      for (let attempt = 0; !final && !this.closing; attempt++) {
-        const sessionId = this.client?.sessionId;
-        if (!sessionId) return;
-        const after = this.subagentCursors.get(callId) ?? 0;
-        const projected = await readSubagentMessages(this.environment.sessionDir, sessionId, callId, after,
-          (childSession, childCall) => this.bridge?.takeResult(childSession, childCall), this.options.includePartialMessages);
-        this.subagentCursors.set(callId, projected.lastSeq);
-        this.assembler.addExternalUsage(projected.usages);
-        this.cost += projected.cost;
-        this.enforceBudget();
-        for (const message of projected.messages) this.emit(message);
-        if (projected.agentId) this.agentIds.set(callId, projected.agentId);
 
-        final = projected.result !== undefined;
-        terminalSeen ||= this.completedAgentCalls.has(callId);
-        if (final) {
-          this.emit(this.assembler.agentToolResult(callId, this.agentResult(projected.result!)));
-          break;
-        }
-        // A separate forge process may run for a long turn. Keep projecting its
-        // usage while the parent waits, not only when the Agent result arrives.
-        await delay(terminalSeen ? 10 : 50);
-      }
-      if (!final) {
-        const sessionId = this.client?.sessionId;
-        const projected = sessionId ? await readSubagentMessages(this.environment.sessionDir, sessionId, callId, this.subagentCursors.get(callId) ?? 0, undefined, this.options.includePartialMessages) : undefined;
-        if (projected?.result) {
-          this.assembler.addExternalUsage(projected.usages);
-          this.cost += projected.cost;
-          for (const message of projected.messages) this.emit(message);
-          this.emit(this.assembler.agentToolResult(callId, this.agentResult(projected.result)));
-        } else {
-          const text = String(terminal?.rawOutput?.output ?? "");
-          this.emit(this.assembler.agentToolResult(callId, { agentId: this.agentIds.get(callId) ?? callId, content: text }));
-        }
-      }
-    })().catch((error) => {
-      this.failure = error instanceof Error ? error : new Error(String(error));
-      this.poke();
-    }).finally(() => this.agentPolls.delete(callId));
-    this.agentPolls.set(callId, poll);
+  private readonly onAbort = (): void => {
+    if (this.done) return;
+    this.failure ??= new AbortError();
+    this.close();
+  };
+  private run(): void {
+    if (this.runner) return;
+    if (this.controller.signal.aborted) return this.onAbort();
+    this.telemetry.begin("");
+    this.runner = this.converse()
+      .catch((error: unknown) => { if (!this.closing) this.fail(error); })
+      .finally(async () => {
+        this.telemetry.end(this.failure);
+        await this.release();
+        this.finish();
+      });
   }
-  private agentResult(result: { agentId: string; content: string }): { agentId: string; content: string } {
-    return { ...result, content: this.handbacks.get(result.agentId) ?? result.content };
+  private async converse(): Promise<void> {
+    await this.start();
+    for (;;) {
+      const message = await this.nextInput();
+      if (!message || this.closing) break;
+      await this.converseOnce(message);
+      this.telemetry.end();
+      if (this.failure) throw this.failure;
+    }
+    if (!this.closing) await this.hooks.run("SessionEnd", this.hookInput("SessionEnd", { reason: "other" }), this.work.signal);
   }
-  private findTool(id: string): { id: string; name: string; input: Record<string, unknown> } | undefined {
-    const update = this.lastToolUpdates.get(id);
-    if (!update) return undefined;
-    const identity = toolIdentity(update);
-    const updated = this.updatedToolInputs.get(id);
-    return { id, name: identity.name, input: updated ?? identity.input };
-  }
-  private localSkills: ReturnType<typeof loadLocalSkills> = [];
-  private readonly transcriptWrites = new Set<Promise<void>>();
-  private readonly handbacks = new Map<string, string>();
-  private readonly lastToolUpdates = new Map<string, AcpUpdate>();
-  private readonly updatedToolInputs = new Map<string, Record<string, unknown>>();
-  private readonly permissionDeniedCalls = new Set<string>();
-  private readonly preAuthorizedCalls = new Set<string>();
-  private readonly hookUpdatedInputs = new Map<string, Record<string, unknown>>();
-  private readonly hookToolOutputs = new Map<string, unknown>();
-  private httpStopHandled = false;
-  private rootSideCursor = 0;
-  private readonly subagentCursors = new Map<string, number>();
-  private readonly agentPolls = new Map<string, Promise<void>>();
-  private readonly completedAgentCalls = new Set<string>();
-  private readonly agentIds = new Map<string, string>();
-  private readonly toolStartedAt = new Map<string, number>();
-  private async initializationMessage(): Promise<SDKSystemMessage> {
-    if (!this.initPromise) this.initPromise = Promise.resolve().then(() => {
-      if (!this.client?.sessionId) throw new Error("forge session is not initialized");
-      return {
-        type: "system", subtype: "init", session_id: this.client.sessionId, uuid: randomUUID(),
-        cwd: this.options.cwd, model: "auto", tools: ["Bash", "Edit", "Read", "WebSearch", ...this.bridge!.backends.tools],
-        mcp_servers: this.bridge!.backends.statuses.map((s) => ({ name: s.name, status: s.status })),
-        permissionMode: this.options.permissionMode, apiKeySource: "none", claude_code_version: this.client.initializeResult?.agentInfo?.version ?? "unknown",
-        slash_commands: [], output_style: "default", skills: this.localSkills.map((skill) => skill.qualified),
-        plugins: (this.options.plugins ?? []).map((plugin) => ({ name: plugin.path.split("/").at(-1) ?? plugin.path, path: plugin.path })), capabilities: ["forge_acp_sdk_v1"],
-      };
+  private async start(): Promise<void> {
+    const environment = this.environment = createQueryEnvironment(this.options);
+    const transcripts = this.transcripts = sessionTranscripts(this.options, environment);
+    this.servers = Promise.all([this.bridge.start(this.options.env ?? process.env), this.hookServer.start()]);
+    const [mcpServers, hook] = await this.servers;
+    const agents = forgeAgents(this.options, (name) => this.skillText(name));
+    const spawn = forgeSpawnLimits(this.options);
+    environment.configure({ mcpServers, hooks: Object.fromEntries(FORGE_HOOK_EVENTS.map((event) => [event, [hook]])), ...(agents ? { agents } : {}), ...(spawn ? { spawn } : {}) });
+    if (this.closing) throw new AbortError();
+    this.client = new ForgeAcpClient(this.options, environment, {
+      update: (update) => { this.updates = this.updates.then(() => this.onUpdate(update)).catch((error: unknown) => this.fail(error)); },
+      permission: (request) => this.onPermission(request),
     });
-    return this.initPromise;
+    await this.client.initialize();
+    const sessionId = await this.openSession(environment, transcripts);
+    this.assembler.setSession(sessionId);
+    this.telemetry.setSession(sessionId);
+    await this.watch(sessionId, transcripts);
+    this.init = this.initMessage(sessionId);
+    this.emit(this.init);
+    this.wake();
   }
-  private hookInput(event: HookInput["hook_event_name"], extra: Record<string, unknown>): Record<string, unknown> {
+  private async openSession(environment: QueryEnvironment, transcripts: SessionTranscripts): Promise<string> {
+    const { sessionId, forkSession } = this.options;
+    const resume = this.options.resume ?? (this.options.continue ? newestSessionForCwd(environment.sessionDir, this.options.cwd) : undefined);
+    if (forkSession && !resume) throw new Error("options.forkSession requires options.resume");
+    if (sessionId && resume && !forkSession) throw new Error("options.sessionId with options.resume requires options.forkSession: a resumed session keeps its id");
+    const client = this.client!;
+    if (resume && !forkSession) {
+      transcripts.prepare(resume, resume);
+      await client.resumeSession(resume);
+      return resume;
+    }
+    const id = sessionId ?? randomUUID();
+    transcripts.prepare(id, resume, forkSession === true);
+    return client.newSession(id, resume);
+  }
+  /** Reads the session's own transcript from here on: what it held before was paid for by the run it came from. */
+  private async watch(sessionId: string, transcripts: SessionTranscripts): Promise<void> {
+    const path = transcripts.forgePath(sessionId);
+    const size = await stat(path).then((file) => file.size, () => 0);
+    const tail = new EventTail(path);
+    const past = size ? await tail.read() : [];
+    this.side = tail;
+    this.agents = new AgentWatcher({
+      sessionDir: transcripts.directory, names: this.names, calls: this.calls, report: (session) => this.decisions.reports.get(session),
+      includePartialMessages: this.options.includePartialMessages === true,
+      emit: (message) => this.emit(message), spend: (calls) => calls.forEach((call) => this.spend(call)), fail: (error) => this.fail(error),
+    });
+    this.agents.start(sessionId, past.at(-1)?.ts ?? (await firstEvent(path).catch(() => undefined))?.ts ?? "");
+  }
+
+  private async converseOnce(message: SDKUserMessage): Promise<void> {
+    const startedAt = Date.now();
+    const turn = this.turn = { interrupted: false, overBudget: false };
+    this.assembler.beginTurn();
+    this.structured.beginTurn();
+    const text = promptText(message);
+    this.telemetry.begin(text);
+    const outputs = await this.hooks.run("UserPromptSubmit", this.hookInput("UserPromptSubmit", { prompt: text }), this.work.signal);
+    const blocked = stopReason(outputs) ?? (outputs.find((output) => !("async" in output) && output.decision === "block") as { reason?: string } | undefined);
+    if (blocked !== undefined) {
+      const reason = typeof blocked === "string" ? blocked : blocked.reason ?? "a UserPromptSubmit hook blocked it";
+      return this.emit(this.assembler.result({ prompt: { stopReason: "end_turn", _meta: { forge: { status: "error", terminal_reason: "hook_stopped" } } }, startedAt, apiMs: 0, errors: [`The prompt was not sent: ${reason}`] }));
+    }
+    const additions = [...contexts(outputs), ...(this.options.outputFormat ? [STRUCTURED_OUTPUT_PROMPT] : [])].join("\n\n");
+    let prompt: AcpPromptResult = { stopReason: "cancelled", _meta: { forge: { status: "cancelled" } } };
+    let apiError: Error | undefined;
+    if (!turn.interrupted) {
+      try { prompt = await this.client!.prompt(acpPrompt(message, additions)); }
+      catch (error) {
+        // Forge answers a failed turn and stays usable. Anything else means it is gone.
+        const code = (error as { code?: number }).code;
+        if (code !== -32603 || this.client!.process.exitCode !== null) throw error;
+        apiError = error as Error;
+        prompt = { stopReason: "end_turn", _meta: { forge: { status: "error" } } };
+      }
+    }
+    await this.updates;
+    await this.agents?.scan();
+    await this.readSide();
+    if (this.closing) return;
+    this.turn = undefined;
+    for (const left of this.assembler.settle()) this.emit(left);
+    if (apiError) this.emit(assistantError(this.client!.sessionId!, apiError));
+    const stopped = prompt._meta?.forge?.terminal_reason === "hook_stopped" || prompt._meta?.forge?.status === "hook_stopped";
+    this.emit(this.assembler.result({
+      prompt, startedAt, apiMs: Date.now() - startedAt, budgetExceeded: turn.overBudget, structuredOutput: this.structured.value,
+      ...(stopped ? {} : { unanswered: this.structured.missing }),
+      ...(apiError ? { errors: [apiError.message] } : {}),
+    }));
+  }
+
+  private async onUpdate(update: AcpUpdate): Promise<void> {
+    const session = this.client?.sessionId ?? "";
+    const call = update.toolCallId;
+    this.name(update, session);
+    this.telemetry.update(update);
+    const ended = update.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed");
+    const name = update._meta?.forge?.tool?.name;
+    if (call && update.sessionUpdate === "tool_call" && (name === "Agent" || name === "AgentMessage")) this.agents?.began(call);
+    const record = call && ended ? this.calls.last(session, call, "message") : undefined;
+    if (call && ended) {
+      this.agents?.finished(call);
+      if (record?.agent) {
+        await this.agents?.scan();
+        this.agents?.claim(record.agent.agentId);
+      }
+      await this.readSide();
+    }
+    if (update.sessionUpdate === "usage_update") this.charge(usageCost(update));
+    for (const message of this.assembler.update(update, record)) this.emit(message);
+  }
+  /** Gives an update the SDK's names, inputs and ids, so nothing after this has to know forge's. */
+  private name(update: AcpUpdate, session: string): void {
+    const forge = update._meta?.forge;
+    if (forge?.tool) {
+      const { name, input } = this.names.resolve(forge.tool.name, objectInput(forge.tool.input), forge.mcp);
+      forge.tool = { name, input };
+    }
+    if (update.toolCallId) update.toolCallId = this.calls.publicId(session, update.toolCallId);
+  }
+  private async onPermission(request: AcpPermissionRequest): Promise<Record<string, unknown>> {
+    const session = this.client?.sessionId ?? "";
+    this.name(request.toolCall, session);
+    const decision = await gateAcpPermission(this.options, request, this.work.signal);
+    if (decision.interrupt) void this.interrupt();
+    return acpOutcome(decision, decision.remember === true && request.options.some((option) => option.optionId === "allow_always"));
+  }
+  /** Model calls forge made beside the root's replies. They reach the session's transcript and no ACP message. */
+  private async readSide(): Promise<void> {
+    for (const event of await this.side?.read() ?? []) {
+      // A compaction asks for its summary in the conversation's own transcript.
+      if (event.type === "user_msg") this.compacting = event.payload?.from === "forge:compact" && event.payload?.mode !== "steering";
+      const call = sideCall(event) ?? (event.type === "model_msg" && this.compacting ? modelCall(event) : undefined);
+      if (!call) continue;
+      if (event.type === "model_msg") this.compacting = false;
+      this.spend(call);
+      if (this.options.includePartialMessages) for (const partial of usageEvents(call)) this.emit({ type: "stream_event", event: partial, parent_tool_use_id: null, uuid: randomUUID(), session_id: this.client?.sessionId ?? "" });
+    }
+  }
+  private spend(call: ModelCall): void {
+    this.assembler.spend(call);
+    this.charge(call.usage.cost ?? 0);
+  }
+  private charge(cost: number): void {
+    this.cost += cost;
+    const { maxBudgetUsd } = this.options;
+    if (maxBudgetUsd === undefined || this.cost < maxBudgetUsd || !this.turn || this.turn.overBudget) return;
+    this.turn.overBudget = true;
+    this.client?.interrupt();
+  }
+
+  private initMessage(sessionId: string): SDKSystemInitMessage {
+    const { tools } = this.options;
+    const aliased = new Set(Object.keys(this.names.aliases));
+    const builtIn = FORGE_BUILT_IN_TOOLS.filter((name) => !aliased.has(name) && (!Array.isArray(tools) || tools.includes(name)));
     return {
-      hook_event_name: event,
-      session_id: this.client?.sessionId ?? "",
-      transcript_path: this.client?.sessionId ? this.environment.transcriptPath(this.client.sessionId) : "",
-      cwd: this.options.cwd,
-      permission_mode: this.options.permissionMode,
-      ...extra,
+      type: "system", subtype: "init", session_id: sessionId, uuid: randomUUID(), cwd: this.options.cwd, model: "auto",
+      tools: [...builtIn, ...this.bridge.backends.tools], mcp_servers: this.serverStatuses().map(({ name, status }) => ({ name, status })),
+      permissionMode: this.options.permissionMode, apiKeySource: "none", claude_code_version: this.client?.initializeResult?.agentInfo?.version ?? "unknown",
+      slash_commands: [], output_style: "default", skills: this.skills.map((skill) => skill.qualified),
+      plugins: (this.options.plugins ?? []).map((plugin) => ({ name: plugin.path.split("/").at(-1) ?? plugin.path, path: plugin.path })), capabilities: ["forge_acp_sdk_v1"],
     };
   }
+  private serverStatuses(): McpServerStatus[] { return this.bridge.backends.statuses.filter(({ name }) => !OWN_SERVERS.has(name)); }
+  private skillText(name: string): string | undefined { return this.skills.find((skill) => skill.qualified === name || skill.name === name)?.text; }
+  private transcriptPath(): string { return this.client?.sessionId && this.transcripts ? this.transcripts.path(this.client.sessionId) : ""; }
+  private hookInput(event: HookInput["hook_event_name"], extra: Record<string, unknown>): HookInput {
+    return { hook_event_name: event, session_id: this.client?.sessionId ?? "", transcript_path: this.transcriptPath(), cwd: this.options.cwd, permission_mode: this.options.permissionMode, ...extra } as unknown as HookInput;
+  }
+
+  private async readInput(stream: AsyncIterable<SDKUserMessage>): Promise<void> {
+    for await (const message of stream) {
+      if (this.closing) return;
+      this.input.push(message);
+      this.wake();
+    }
+  }
   private async nextInput(): Promise<SDKUserMessage | undefined> {
-    if (this.closing) return undefined;
-    if (this.internalNextInput) {
-      const next = await this.internalNextInput();
-      return next.done ? undefined : next.value;
-    }
-    while (!this.inputQueue.length && !this.inputDone) await delay(5);
-    return this.inputQueue.shift();
+    while (!this.input.length && !this.inputDone && !this.failure) await this.change();
+    return this.failure ? undefined : this.input.shift();
   }
-  private async consumeExternalStream(): Promise<void> {
-    try {
-      if (!this.externalStream) return;
-      for (;;) {
-        const next = await this.externalStream.next();
-        if (next.done) break;
-        this.inputQueue.push(next.value);
-      }
-    } catch (error) { this.failure = error instanceof Error ? error : new Error(String(error)); }
-    finally { this.inputDone = true; this.poke(); }
-  }
-  private closeResources(): Promise<void> {
-    if (this.cleanupPromise) return this.cleanupPromise;
-    this.cleanupPromise = this.performCloseResources();
-    return this.cleanupPromise;
-  }
-  private async pendingPrompt(): Promise<void> {
-    while (!this.promptResult && !this.promptError) await delay(5);
-  }
-  private async performCloseResources(): Promise<void> {
-    if (!this.client && !this.bridge) { this.environment.cleanup(); return; }
-    const client = this.client;
-    const bridge = this.bridge;
-    client?.interrupt();
-    const exited = client ? client.peer.exited : Promise.resolve({ code: 0, signal: null });
-    await client?.shutdown();
-    if (this.promptResult === undefined && this.promptError === undefined) {
-      await Promise.race([this.pendingPrompt(), delay(250)]);
-    }
-    await Promise.race([exited, delay(5_000)]);
-    if (client && client.process.exitCode === null && client.process.signalCode === null) {
-      terminate(client.process, "SIGTERM");
-      await Promise.race([exited, delay(1_000)]);
-      if (client.process.exitCode === null && client.process.signalCode === null) terminate(client.process, "SIGKILL");
-    }
-    await Promise.allSettled([...this.agentPolls.values()]);
-    await Promise.allSettled([...this.transcriptWrites]);
-    await this.factoryHooks?.close();
-    await bridge?.close();
-    this.environment.cleanup();
+  private async started(): Promise<void> {
+    this.run();
+    while (!this.init && !this.failure && !this.done) await this.change();
+    if (this.failure) throw this.failure;
+    if (!this.init) throw new Error("The query is closed");
   }
   private emit(message: SDKMessage): void {
-    const writing = this.transcripts.append(message);
-    if (writing) {
-      this.transcriptWrites.add(writing);
-      void writing.catch((error) => { this.failure = error instanceof Error ? error : new Error(String(error)); }).finally(() => this.transcriptWrites.delete(writing));
+    this.transcripts?.append(message);
+    this.telemetry.finish(message);
+    this.output.push(message);
+    this.wake();
+  }
+  private fail(error: unknown): void {
+    this.failure ??= error instanceof Error ? error : new Error(String(error));
+    this.client?.interrupt();
+    this.wake();
+  }
+  private finish(): void {
+    this.done = true;
+    this.controller.signal.removeEventListener("abort", this.onAbort);
+    this.wake();
+  }
+  private change(): Promise<void> { return new Promise((resolve) => this.waiting.add(resolve)); }
+  private wake(): void {
+    const waiting = [...this.waiting];
+    this.waiting.clear();
+    for (const resolve of waiting) resolve();
+  }
+  private release(): Promise<void> { return this.cleanup ??= this.releaseAll().catch((error: unknown) => { if (!this.closing) this.fail(error); }); }
+  private async releaseAll(): Promise<void> {
+    const { client } = this;
+    if (client) {
+      const { exited } = client.peer;
+      await client.shutdown();
+      await Promise.race([exited, delay(5_000)]);
+      for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+        if (client.process.exitCode !== null || client.process.signalCode !== null) break;
+        terminate(client.process, signal);
+        await Promise.race([exited, delay(1_000)]);
+      }
+      await this.updates;
     }
-    this.queue.push(message);
-    this.poke();
+    this.agents?.stop();
+    this.work.abort(new AbortError());
+    // Closing the bridge also ends a server that is still being connected to, so the start it belongs to settles.
+    await this.bridge.close();
+    await this.servers?.catch(() => {});
+    await Promise.allSettled([this.hookServer.close(), this.transcripts?.written()]);
+    this.environment?.cleanup();
   }
-  private writeForgeConfig(): void {
-    const path = `${this.environment.home}/config.json`;
-    const previous = readFileSync(path, "utf8");
-    const parsed = JSON.parse(previous) as Record<string, unknown>;
-    Object.assign(parsed, this.environment.config);
-    writeFileSync(path, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 });
-  }
-  private poke(): void { for (const wake of this.wake) wake(); }
-  private unsupported(method: string): Error { return new Error(`Query.${method} is not supported by @astropods/adapter-forge`); }
 }
-function channelActive(options: Options): boolean {
-  return (options as any)._forgeInputChannel !== undefined;
-}
+function unsupported(method: string): Promise<never> { return Promise.reject(new Error(`Query.${method} is not supported by @astropods/adapter-forge`)); }
 function userPrompt(text: string): SDKUserMessage {
   return { type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, uuid: randomUUID() };
 }
-function promptText(message: SDKUserMessage): string {
-  const content = message.message.content;
-  return typeof content === "string" ? content : content.map((block) => typeof block === "string" ? block : "text" in block ? block.text : "").join("");
+function promptText({ message: { content } }: SDKUserMessage): string {
+  return typeof content === "string" ? content : content.map((block) => "text" in block ? block.text : "").join("");
 }
-function toAcpPrompt(message: SDKUserMessage, appended?: string): AcpContentBlock[] {
-  const content = message.message.content;
+function acpPrompt({ message: { content } }: SDKUserMessage, appended: string): AcpContentBlock[] {
   const blocks: AcpContentBlock[] = [];
   if (typeof content === "string") blocks.push({ type: "text", text: content });
   else for (const block of content) {
-    if (typeof block === "string") blocks.push({ type: "text", text: block });
-    else if (block.type === "text") blocks.push({ type: "text", text: block.text });
+    if (block.type === "text") blocks.push({ type: "text", text: block.text });
     else if (block.type === "image" && block.source.type === "base64") blocks.push({ type: "image", data: block.source.data, mimeType: block.source.media_type });
     else if (block.type === "image" && block.source.type === "url") blocks.push({ type: "resource_link", uri: block.source.url, mimeType: "image/*" });
+    else if ((block as { type: string }).type === "resource_link") blocks.push(block as unknown as AcpContentBlock);
   }
   if (appended) blocks.push({ type: "text", text: appended });
   return blocks.length ? blocks : [{ type: "text", text: "" }];

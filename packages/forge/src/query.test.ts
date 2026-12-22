@@ -1,96 +1,273 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { cp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { z } from "zod";
-import { collect, world } from "../tests/helpers.js";
+import { bash, call, collect, mcpCall, on, play, resultOf, specific, toolResults, toolUses, world, type FakeScript, type World } from "../tests/helpers.js";
+import { AbortError, ForgeProcessError, ForgeVersionError } from "./errors.js";
 import { query } from "./index.js";
 import { createSdkMcpServer, tool } from "./mcp/tool.js";
-import { ForgeProcessError, ForgeVersionError } from "./errors.js";
 import { normalizeOptions } from "./options.js";
-import type { SDKMessage } from "./types/sdk.js";
+import type { SDKMessage, SDKUserMessage } from "./types/sdk.js";
 
-const worlds: Array<Awaited<ReturnType<typeof world>>> = [];
+const worlds: World[] = [];
 afterEach(async () => { while (worlds.length) await worlds.pop()!.cleanup(); });
-async function runScenario(scenario: string, options: Parameters<ReturnType<typeof world>["options"]>[0] = {}, prompt: any = "hello"): Promise<SDKMessage[]> {
-  const w = await world(scenario); worlds.push(w);
-  return collect(query({ prompt, options: w.options(options) }));
-}
-describe("query goldens", { timeout: 15_000 }, () => {
-  test("text turn and usage", async () => {
-    const messages = await runScenario("text");
-    expect(messages[0]).toMatchObject({ type: "system", subtype: "init", session_id: "11111111-1111-4111-8111-111111111111" });
-    expect(messages.filter((m) => m.type === "assistant").map((m) => m.type === "assistant" && m.message.content[0])).toEqual([{ type: "text", text: "hello from forge", citations: null }]);
-    expect(messages.at(-1)).toMatchObject({ type: "result", subtype: "success", result: "hello from forge", total_cost_usd: 0.002, usage: { input_tokens: 10, output_tokens: 2 } });
+const make = async (script: Parameters<typeof world>[0]): Promise<World> => { const w = await world(script); worlds.push(w); return w; };
+const turns = (...all: FakeScript["turns"]): FakeScript => ({ turns: all });
+const user = (text: string): SDKUserMessage => ({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null });
+// A temp folder of this file's own, so what other tests leave there for a moment is not counted here.
+process.env.TMPDIR = mkdtempSync(join(tmpdir(), "adapter-forge-query-"));
+const folders = (): string[] => readdirSync(tmpdir()).filter((name) => name.startsWith("astro-forge-")).sort();
+const events = (messages: SDKMessage[]): any[] => messages.flatMap((message) => message.type === "stream_event" ? [message.event] : []);
+const schema = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
+
+describe("messages", () => {
+  test("a text turn", async () => {
+    const messages = await play(await make("text"), { sessionId: "11111111-1111-4111-8111-111111111111" });
+    expect(messages.map((message) => message.type)).toEqual(["system", "assistant", "result"]);
+    expect(messages[0]).toMatchObject({ subtype: "init", session_id: "11111111-1111-4111-8111-111111111111", model: "auto" });
+    expect(messages[1]).toMatchObject({ message: { model: "stub-model", content: [{ type: "text", text: "hello from forge" }], usage: { input_tokens: 10, output_tokens: 2 } } });
+    expect(messages[2]).toMatchObject({ subtype: "success", result: "hello from forge", total_cost_usd: 0.002, num_turns: 1, usage: { input_tokens: 10, output_tokens: 2 } });
   });
-  test("tool use and result", async () => {
-    const messages = await runScenario("tool");
-    expect(messages.some((m) => m.type === "assistant" && m.message.content.some((b) => b.type === "tool_use" && b.name === "Bash"))).toBe(true);
-    expect(messages.some((m) => m.type === "user" && m.tool_use_result === "forged")).toBe(true);
+  test("streaming follows the API: one start per reply, blocks in order, and its stop after the tools it asked for", async () => {
+    const messages = await play(await make(turns([{ thinking: "hm", text: "checking the files", calls: [bash("c1", "printf one"), bash("c2", "printf two")] }, { text: "done" }])), { includePartialMessages: true, allowedTools: ["Bash"] });
+    const seen = events(messages);
+    expect(seen.filter((event) => event.type === "message_start").map((event) => event.message.id)).toEqual(["msg_1_1", "msg_1_2"]);
+    expect(seen.filter((event) => event.type === "message_stop")).toHaveLength(2);
+    const first = seen.slice(0, seen.findIndex((event) => event.type === "message_stop"));
+    expect(first.filter((event) => event.type === "content_block_start").map((event) => [event.index, event.content_block.type])).toEqual([[0, "thinking"], [1, "text"], [2, "tool_use"]]);
+    expect(first.filter((event) => event.type === "content_block_start").length).toBe(first.filter((event) => event.type === "content_block_stop").length);
+    expect(first.filter((event) => event.delta?.type === "text_delta").map((event) => event.delta.text).join("")).toBe("checking the files");
+    expect(toolUses(messages).map((block) => block.id)).toEqual(["c1", "c2"]);
+    expect(toolResults(messages).map((message) => message.tool_use_result)).toEqual(["one", "two"]);
   });
-  test("permission allow and deny with reason", async () => {
-    const allowed: any[] = [];
-    const allow = await runScenario("permission-allow", { canUseTool: async (_name, _input, context) => { allowed.push(context); return { behavior: "allow" }; } });
-    expect(allowed[0]).toMatchObject({ toolUseID: "call_bash_1" });
-    expect(allowed[0].requestId).toBeString();
-    expect(allow.at(-1)).toMatchObject({ subtype: "success" });
-    const deny = await runScenario("permission-deny", { canUseTool: async () => ({ behavior: "deny", message: "not safe" }) });
-    expect(deny.some((m) => m.type === "user" && m.tool_use_result === "not safe")).toBe(true);
-    expect(deny.at(-1)).toMatchObject({ permission_denials: [{ tool_name: "Bash", tool_use_id: "call_bash_1" }] });
+  test("cost and per-model figures add up over the conversation, a turn's usage does not", async () => {
+    const messages = await play(await make("multi-turn"), {}, (async function* () { yield user("one"); yield user("two"); })());
+    const results = messages.filter((message) => message.type === "result") as any[];
+    expect(results.map((result) => [result.result, result.total_cost_usd, result.usage.input_tokens, result.modelUsage["stub-model"].inputTokens])).toEqual([["answer 1", 0.002, 10, 10], ["answer 2", 0.004, 10, 20]]);
   });
-  test("SDK tool through the real bridge", async () => {
-    const seen: any[] = [];
-    const server = createSdkMcpServer({ name: "demo", tools: [tool("echo", "echo text", { text: z.string() }, async ({ text }) => { seen.push(text); return { content: [{ type: "text", text: `echo:${text}` }] }; })] });
-    const messages = await runScenario("mcp", { mcpServers: { demo: server }, allowedTools: ["mcp__demo__echo"] });
-    expect(seen).toEqual(["hi"]);
-    expect(messages.some((m) => m.type === "assistant" && m.message.content.some((b) => b.type === "tool_use" && b.name === "mcp__demo__echo"))).toBe(true);
-    expect(messages.some((m) => m.type === "user" && JSON.stringify(m.tool_use_result).includes("echo:hi"))).toBe(true);
+  test("init lists the tools and servers a caller configured, and none of the adapter's own", async () => {
+    const demo = createSdkMcpServer({ name: "demo", tools: [tool("echo", "echo", {}, async () => ({ content: [] }))] });
+    const messages = await play(await make("text"), { mcpServers: { demo, broken: { type: "stdio", command: "/definitely/not/a/server" } }, tools: ["Bash", "Glob"], toolAliases: { Bash: "mcp__demo__echo" }, outputFormat: { type: "json_schema", schema } });
+    expect(messages[0]).toMatchObject({ tools: ["mcp__demo__echo", "Glob", "StructuredOutput"], mcp_servers: [{ name: "demo", status: "connected" }, { name: "broken", status: "failed" }] });
   });
-  test("updatedInput reaches the SDK handler", async () => {
-    const seen: any[] = [];
-    const server = createSdkMcpServer({ name: "demo", tools: [tool("echo", "echo text", { text: z.string() }, async ({ text }) => { seen.push(text); return { content: [{ type: "text", text }] }; })] });
-    const postInputs: unknown[] = [];
-    const messages = await runScenario("mcp", { mcpServers: { demo: server }, canUseTool: async () => ({ behavior: "allow", updatedInput: { text: "updated" } }) });
-    expect(seen).toEqual(["updated"]);
-    expect(postInputs).toEqual([]);
-    expect(messages.some((m) => m.type === "assistant" && m.message.content.some((b) => b.type === "tool_use" && JSON.stringify(b.input).includes("updated")))).toBe(true);
+});
+describe("structured output", () => {
+  test("is returned when the model gives it", async () => {
+    expect(resultOf(await play(await make("structured"), { outputFormat: { type: "json_schema", schema } }))).toMatchObject({ subtype: "success", structured_output: { answer: "structured answer" } });
   });
-  test("denied SDK tool never invokes handler", async () => {
-    let invoked = false;
-    const server = createSdkMcpServer({ name: "demo", tools: [tool("echo", "echo text", { text: z.string() }, async () => { invoked = true; return { content: [] }; })] });
-    const messages = await runScenario("mcp", { mcpServers: { demo: server } });
-    expect(invoked).toBe(false);
-    expect(messages.some((m) => m.type === "user" && JSON.stringify(m.tool_use_result).includes("Permission denied"))).toBe(true);
-    expect(messages.at(-1)).toMatchObject({ permission_denials: [{ tool_name: "mcp__demo__echo", tool_use_id: "call_mcp_1" }] });
+  test("is asked for again when the model stops without it, and its refusals say why", async () => {
+    const give = (value: unknown) => ({ calls: [call("s", "StructuredOutput", { value })] });
+    const w = await make(turns([{ text: "here you go" }, give({ wrong: 1 }), { text: "done" }, give({ answer: "yes" }), { text: "done" }]));
+    expect(resultOf(await play(w, { outputFormat: { type: "json_schema", schema } }))).toMatchObject({ subtype: "success", structured_output: { answer: "yes" } });
+    const heard = await w.heard();
+    expect(heard[0]).toContain("You must call the StructuredOutput tool");
+    expect(heard.join("\n")).toContain("must have required property 'answer'");
   });
-  test("an allowed MCP execution error is not a permission denial", async () => {
-    const server = createSdkMcpServer({ name: "demo", tools: [tool("echo", "echo text", { text: z.string() }, async () => ({ content: [{ type: "text", text: "tool failed" }], isError: true }))] });
-    const messages = await runScenario("mcp", { mcpServers: { demo: server }, allowedTools: ["mcp__demo__echo"] });
-    expect(messages.at(-1)).toMatchObject({ permission_denials: [] });
+  test("ends in the SDK's error when it never comes, unless a hook ended the run", async () => {
+    expect(resultOf(await play(await make("text"), { outputFormat: { type: "json_schema", schema } }))).toMatchObject({ subtype: "error_max_structured_output_retries", terminal_reason: "structured_output_retry_exhausted", num_turns: 6 });
+    expect(resultOf(await play(await make("text"), { outputFormat: { type: "json_schema", schema }, hooks: { Stop: on(() => ({ continue: false, stopReason: "suspended" })) } }))).toMatchObject({ subtype: "success", terminal_reason: "hook_stopped" });
   });
-  test("failed MCP backend is reported without aborting the query", async () => {
-    expect(() => normalizeOptions({ mcpServers: { structured_output: createSdkMcpServer({ name: "structured_output" }) } })).toThrow("reserved");
-    const messages = await runScenario("text", { mcpServers: { broken: { type: "stdio", command: "/definitely/not/a/server" } } });
-    expect(messages[0]).toMatchObject({ type: "system", mcp_servers: [{ name: "broken", status: "failed" }] });
-    expect(messages.at(-1)).toMatchObject({ type: "result", subtype: "success" });
+});
+describe("ending", () => {
+  test("a model API failure is a typed assistant error right before the result", async () => {
+    const cases = { "Error: 429 Too many requests": "rate_limit", "[forge] Error: 401 Incorrect API key": "authentication_failed", "[forge] Error: 529 overloaded_error": "overloaded", "Error: 503 upstream": "server_error", "[forge] Error: Connection error.": "server_error", "something else in line 4290": "unknown" };
+    await Promise.all(Object.entries(cases).map(async ([rpcError, error]) => {
+      const messages = await play(await make({ turns: [], rpcError }));
+      expect(messages.at(-2)).toMatchObject({ type: "assistant", error });
+      expect(messages.at(-1)).toMatchObject({ subtype: "error_during_execution", terminal_reason: "api_error", errors: [rpcError] });
+    }));
   });
-  test("partial stream has complete Anthropic lifecycle", async () => {
-    const messages = await runScenario("text", { includePartialMessages: true });
-    const events = messages.filter((m) => m.type === "stream_event").map((m) => m.type === "stream_event" && m.event.type);
-    expect(events[0]).toBe("message_start");
-    expect(events).toContain("content_block_delta");
-    expect(events.at(-1)).toBe("message_stop");
-    expect(messages.some((m) => m.type === "assistant" && m.message.content.some((b) => b.type === "text" && b.text === "hello from forge"))).toBe(true);
+  test("limits have their own subtypes", async () => {
+    expect(resultOf(await play(await make("max-turns")))).toMatchObject({ subtype: "error_max_turns" });
+    expect(resultOf(await play(await make("budget"), { maxBudgetUsd: 1 }))).toMatchObject({ subtype: "error_max_budget_usd" });
+    const two = await play(await make("budget"), { maxBudgetUsd: 3 }, (async function* () { yield user("one"); yield user("two"); })());
+    expect(two.filter((message) => message.type === "result").map((message: any) => message.subtype)).toEqual(["success", "error_max_budget_usd"]);
   });
-  test("max turns and RPC error map to result subtypes", async () => {
-    expect((await runScenario("max-turns")).at(-1)).toMatchObject({ subtype: "error_max_turns" });
-    const messages = await runScenario("rpc-error");
-    expect(messages.some((message) => message.type === "assistant" && message.error === "unknown" && message.message.content[0]?.type === "text" && message.message.content[0].text === "scripted turn failure")).toBe(true);
-    expect(messages.at(-1)).toMatchObject({ subtype: "error_during_execution", terminal_reason: "api_error", errors: ["scripted turn failure"] });
+  test("an old forge and a crashed one throw", async () => {
+    await expect(play(await make("old-forge"))).rejects.toThrow(ForgeVersionError);
+    await expect(play(await make("crash"))).rejects.toThrow(ForgeProcessError);
   });
-  test("old forge fails at feature negotiation", async () => {
-    const w = await world("old-forge"); worlds.push(w);
-    expect(collect(query({ prompt: "hello", options: w.options() }))).rejects.toThrow(ForgeVersionError);
+  test("a missing folder fails at once and says so", async () => {
+    const started = Date.now();
+    await expect(play(await make("text"), { cwd: "/definitely/not/here" })).rejects.toThrow("options.cwd is not a directory: /definitely/not/here");
+    expect(Date.now() - started).toBeLessThan(1_000);
   });
-  test("crash throws ForgeProcessError", async () => {
-    const w = await world("crash"); worlds.push(w);
-    expect(collect(query({ prompt: "hello", options: w.options() }))).rejects.toThrow(ForgeProcessError);
+});
+describe("control", () => {
+  test("interrupt ends the turn and keeps the conversation, and the caller's controller", async () => {
+    const w = await make("interrupt");
+    const controller = new AbortController();
+    const q = query({ prompt: (async function* () { yield user("one"); yield user("two"); })(), options: w.options({ abortController: controller }) });
+    const messages: SDKMessage[] = [];
+    for await (const message of q) {
+      messages.push(message);
+      if (message.type === "system") setTimeout(() => void q.interrupt(), 50);
+    }
+    const results = messages.filter((message) => message.type === "result") as any[];
+    expect(results.map((result) => [result.subtype, result.result ?? result.stop_reason])).toEqual([["error_during_execution", "cancelled"], ["success", "answer 2"]]);
+    expect(JSON.stringify(messages[1])).toContain("working");
+    expect(controller.signal.aborted).toBe(false);
   });
+  test("an abort during a turn throws, and one that came first starts nothing", async () => {
+    const w = await make("interrupt");
+    const controller = new AbortController();
+    const q = query({ prompt: "hello", options: w.options({ abortController: controller }) });
+    await q.next();
+    controller.abort();
+    await expect(collect(q)).rejects.toThrow(AbortError);
+    const before = folders();
+    const late = query({ prompt: "hello", options: w.options({ abortController: controller }) });
+    await expect(late.next()).rejects.toThrow(AbortError);
+    expect((await w.log()).filter((entry) => entry.kind === "started")).toHaveLength(1);
+    expect(folders()).toEqual(before);
+  });
+  test("nothing is left behind by a query that is never read, aborted before it is, aborted while it starts, or refused", async () => {
+    const w = await make({ ...turns([{ text: "hello" }]), startDelayMs: 300 });
+    const before = folders();
+    query({ prompt: "hello", options: w.options() });
+    const controller = new AbortController();
+    const unread = query({ prompt: "hello", options: w.options({ abortController: controller }) });
+    controller.abort();
+    await expect(unread.next()).rejects.toThrow(AbortError);
+    expect(() => query({ prompt: "hello", options: w.options({ skills: ["none:none"] }) })).toThrow("no local plugin");
+    const starting = new AbortController();
+    const early = query({ prompt: "hello", options: w.options({ abortController: starting }) });
+    const reading = early.next();
+    setTimeout(() => starting.abort(), 100);
+    await expect(reading).rejects.toThrow(AbortError);
+    await early.return();
+    expect(folders()).toEqual(before);
+  });
+  test("closing twice, and leaving the loop early, both end it", async () => {
+    const w = await make("interrupt");
+    for await (const message of query({ prompt: "hello", options: w.options() })) if (message.type === "system") break;
+    const q = query({ prompt: "hello", options: w.options() });
+    const reading = collect(q);
+    q.close();
+    q.close();
+    await reading;
+    expect(await q.next()).toEqual({ done: true, value: undefined });
+  });
+  test("no signal handler is added: what a signal means is the host's to say", async () => {
+    const counts = () => (["SIGTERM", "SIGINT"] as const).map((signal) => process.listenerCount(signal));
+    const before = counts();
+    await play(await make("text"));
+    expect(counts()).toEqual(before);
+  });
+  test("streamInput adds turns", async () => {
+    const w = await make("multi-turn");
+    const q = query({ prompt: (async function* () { yield user("one"); await Bun.sleep(300); })(), options: w.options() });
+    const reading = collect(q);
+    await q.streamInput((async function* () { yield user("two"); })());
+    expect((await reading).filter((message) => message.type === "result")).toHaveLength(2);
+  });
+  test("setPermissionMode asks for the same consent as the option, and `auto` is judged from its first call", async () => {
+    const w = await make(turns([{ text: "ready" }], [{ calls: [bash("c1", "printf JUDGE-DENY"), bash("c2", "printf fine")] }, { text: "done" }]));
+    let release!: () => void;
+    const changed = new Promise<void>((resolve) => { release = resolve; });
+    const q = query({ prompt: (async function* () { yield user("one"); await changed; yield user("two"); })(), options: w.options() });
+    const reading = collect(q);
+    await expect(q.setPermissionMode("bypassPermissions")).rejects.toThrow("allowDangerouslySkipPermissions");
+    await expect(q.setPermissionMode("everything" as never)).rejects.toThrow("Unknown permissionMode");
+    await q.setPermissionMode("auto");
+    release();
+    const messages = await reading;
+    expect(toolResults(messages).map((message) => message.message.content[0].is_error)).toEqual([true, false]);
+    expect(resultOf(messages).permission_denials).toMatchObject([{ tool_use_id: "c1" }]);
+  });
+  test("a model choice is accepted and does nothing", async () => {
+    const q = query({ prompt: "hello", options: (await make("text")).options({ model: "ignored" }) });
+    await q.setModel("different");
+    expect(await q.supportedModels()).toMatchObject([{ value: "auto" }]);
+    expect((await collect(q))[0]).toMatchObject({ model: "auto" });
+  });
+  test("a prompt hook can add to a prompt or stop it", async () => {
+    const w = await make("text");
+    await play(w, { hooks: { UserPromptSubmit: on(() => specific("UserPromptSubmit", { additionalContext: "remember this" })) } });
+    expect(JSON.stringify((await w.log()).find((entry) => entry.kind === "prompt"))).toContain("remember this");
+    const blocked = await make("text");
+    expect(resultOf(await play(blocked, { hooks: { UserPromptSubmit: on(() => ({ decision: "block", reason: "not today" })) } }))).toMatchObject({ is_error: true, errors: ["The prompt was not sent: not today"] });
+    expect((await blocked.log()).some((entry) => entry.kind === "prompt")).toBe(false);
+  });
+  test("session hooks fire in order", async () => {
+    const order: string[] = [];
+    const note = (name: string) => on(() => { order.push(name); });
+    await play(await make("tool"), { allowedTools: ["Bash"], hooks: Object.fromEntries(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolBatch", "Stop", "SessionEnd"].map((name) => [name, note(name)])) });
+    expect(order).toEqual(["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolBatch", "Stop", "SessionEnd"]);
+  });
+});
+describe("sessions", () => {
+  test("a fork goes on from a copied folder under a new id, and does not pay for what the first run spent", async () => {
+    const w = await make(turns([{ calls: [bash("c1", "printf one")] }, { text: "done" }]));
+    const first = { sessionId: "11111111-1111-4111-8111-111111111111", permissionMode: "auto" as const, persistSession: true };
+    const home = join(w.root, "claude-a");
+    await play(w, { ...first, env: { CLAUDE_CONFIG_DIR: home } });
+    const project = join(home, "projects", readdirSync(join(home, "projects"))[0]);
+    const lines = readFileSync(join(project, `${first.sessionId}.jsonl`), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(lines.map((line) => line.type)).toEqual(["system", "assistant", "user", "assistant", "system"]);
+    expect(lines.slice(1).map((line) => line.parentUuid)).toEqual(lines.slice(0, -1).map((line) => line.uuid));
+    await cp(home, join(w.root, "claude-b"), { recursive: true });
+    const id = "22222222-2222-4222-8222-222222222222";
+    const messages = await play(w, { env: { CLAUDE_CONFIG_DIR: join(w.root, "claude-b") }, persistSession: true, resume: first.sessionId, forkSession: true, sessionId: id });
+    expect(messages[0]).toMatchObject({ session_id: id });
+    expect(Object.keys(resultOf(messages).modelUsage)).toEqual(["stub-model"]);
+    expect((await w.log()).filter((entry) => entry.kind === "session").at(-1).params._meta.forge).toMatchObject({ sessionId: id, forkFrom: first.sessionId });
+  });
+  test("resume keeps the id, and says what is missing", async () => {
+    const w = await make("multi-turn");
+    const env = { CLAUDE_CONFIG_DIR: join(w.root, "claude") };
+    const first = await play(w, { env, persistSession: true });
+    const id = (first[0] as any).session_id;
+    expect((await play(w, { env, persistSession: true, resume: id }))[0]).toMatchObject({ session_id: id });
+    await expect(play(w, { env, persistSession: true, resume: "99999999-9999-4999-8999-999999999999" })).rejects.toThrow("Cannot resume session");
+    await expect(play(w, { resume: id, sessionId: id })).rejects.toThrow("requires options.forkSession");
+  });
+  test("persistSession false writes nothing outside its own folder", async () => {
+    const w = await make("text");
+    await play(w, { env: { CLAUDE_CONFIG_DIR: join(w.root, "claude") } });
+    expect(existsSync(join(w.root, "claude"))).toBe(false);
+  });
+  test("a long transcript is appended to, not written again for every message", async () => {
+    const size = 1_500;
+    const w = await make(turns([{ calls: Array.from({ length: size }, (_, index) => call(`c${index}`, "Read", { path: "x".repeat(4_000) })) }, { text: "done" }]));
+    const started = Date.now();
+    await play(w, { env: { CLAUDE_CONFIG_DIR: join(w.root, "claude") }, persistSession: true, allowedTools: ["Read"] });
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 20_000);
+});
+describe("the process forge runs in", () => {
+  test("gets the environment the caller gives, with forge's sign-in and nothing else of the host's", async () => {
+    const w = await make("text");
+    Object.assign(process.env, { FACTORY_SECRET: "x", GATEWAY_KEY: "placeholder", ANTHROPIC_API_KEY: "x" });
+    try {
+      await play(w, { env: { MINE: "1", ANTHROPIC_API_KEY: "y" } });
+      const [{ env }] = await w.log();
+      expect(env).toContain("MINE");
+      expect(env).toContain("GATEWAY_KEY");
+      expect(env).not.toContain("FACTORY_SECRET");
+      expect(env).not.toContain("ANTHROPIC_API_KEY");
+    } finally { for (const name of ["FACTORY_SECRET", "GATEWAY_KEY", "ANTHROPIC_API_KEY"]) delete process.env[name]; }
+  });
+  test("offers skills by name and puts an agent's skills in its prompt", async () => {
+    const w = await make(turns([{ calls: [call("s1", "Skill", { skill: "work:review" }), call("s2", "Skill", { skill: "work:other" })] }, { text: "done" }]));
+    const plugin = join(w.root, "work");
+    mkdirSync(join(plugin, "skills", "review"), { recursive: true });
+    writeFileSync(join(plugin, "skills", "review", "SKILL.md"), "---\ndescription: Review a change\n---\nLook twice.");
+    const options = { plugins: [{ type: "local" as const, path: plugin }], skills: ["work:review"] };
+    const messages = await play(w, options);
+    expect(toolResults(messages).map((message) => [message.message.content[0].is_error, JSON.stringify(message.tool_use_result).includes("Look twice")])).toEqual([[false, true], [true, false]]);
+    expect(messages[0]).toMatchObject({ skills: ["work:review"] });
+    await expect(play(await make("text"), { ...options, agents: { a: { description: "d", prompt: "p", skills: ["work:absent"] } } })).rejects.toThrow("names skill");
+  });
+});
+test("reserved server names are refused", () => {
+  expect(() => normalizeOptions({ mcpServers: { structured_output: createSdkMcpServer({ name: "structured_output" }) } })).toThrow("reserved");
+});
+test("an SDK tool's own error is an error result and no denial", async () => {
+  const demo = createSdkMcpServer({ name: "demo", tools: [tool("echo", "echo", { text: z.string() }, async () => ({ content: [{ type: "text", text: "tool failed" }], isError: true }))] });
+  const messages = await play(await make(turns([{ calls: [mcpCall("c1", "demo", "echo", { text: "hi" })] }, { text: "done" }])), { mcpServers: { demo }, allowedTools: ["mcp__demo__echo"] });
+  expect(toolResults(messages)[0].message.content[0]).toMatchObject({ is_error: true, content: "tool failed" });
+  expect(resultOf(messages).permission_denials).toEqual([]);
 });
