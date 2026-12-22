@@ -81,7 +81,9 @@ describe("query goldens", { timeout: 15_000 }, () => {
   });
   test("max turns and RPC error map to result subtypes", async () => {
     expect((await runScenario("max-turns")).at(-1)).toMatchObject({ subtype: "error_max_turns" });
-    expect((await runScenario("rpc-error")).at(-1)).toMatchObject({ subtype: "error_during_execution", errors: ["scripted turn failure"] });
+    const messages = await runScenario("rpc-error");
+    expect(messages.some((message) => message.type === "assistant" && message.error === "unknown" && message.message.content[0]?.type === "text" && message.message.content[0].text === "scripted turn failure")).toBe(true);
+    expect(messages.at(-1)).toMatchObject({ subtype: "error_during_execution", terminal_reason: "api_error", errors: ["scripted turn failure"] });
   });
   test("old forge fails at feature negotiation", async () => {
     const w = await world("old-forge"); worlds.push(w);

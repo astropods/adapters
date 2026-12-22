@@ -41,7 +41,7 @@ export class McpBridge {
     private readonly options: NormalizedOptions,
     private readonly environment: QueryEnvironment,
     readonly backends: McpBackends,
-    private readonly preAuthorized: boolean | ((request: { server: string; tool: string; args: Record<string, unknown>; callId: string }) => boolean) = false,
+    private readonly preAuthorized: boolean | ((request: { server: string; tool: string; args: Record<string, unknown>; callId: string }) => boolean | { updatedInput?: Record<string, unknown> }) = false,
   ) {}
   async start(): Promise<void> {
     await this.backends.connectAll(this.environment.env);
@@ -98,8 +98,8 @@ export class McpBridge {
     if (!name) return void respond(res, 404, { error: "not found" });
     const backend = this.backends.get(name);
     if (!backend) return void respond(res, 404, { error: `unknown MCP server ${name}` });
-    if (!this.authorized(req)) return void respond(res, 401, { error: "invalid bridge bearer token" });
     if (!validHost(req.headers.host)) return void respond(res, 403, { error: "invalid Host header" });
+    if (!this.authorized(req)) return void respond(res, 401, { error: "invalid bridge bearer token" });
     const controller = new AbortController();
     this.controllers.add(controller);
     const abort = () => controller.abort(new Error("forge disconnected the MCP call"));
@@ -107,9 +107,12 @@ export class McpBridge {
     res.once("close", abort);
     try {
       const body = await readBody(req);
-      const session = header(req, "x-forge-session");
+      // Child aliases have their own session id. FORGE_FROM identifies that child;
+      // FORGE_PARENT_SESSION identifies the root whose Agent call owns the result.
+      const session = header(req, "x-forge-agent") || header(req, "x-forge-session");
       const call = header(req, "x-forge-call");
       const authorizations = await this.authorizeBody(body, backend, session, call, controller.signal);
+      const forwarded = rewrittenBody(body, authorizations);
       if (authorizations.some((authorization) => authorization.denial)) {
         return void respond(res, 200, this.errorResponses(body, authorizations));
       }
@@ -123,7 +126,7 @@ export class McpBridge {
       });
       await facade.connect(transport);
       res.once("close", () => void transport.close().catch(() => {}));
-      await transport.handleRequest(req, res, body);
+      await transport.handleRequest(req, res, forwarded);
     } finally {
       this.controllers.delete(controller);
       req.off("aborted", abort);
@@ -197,7 +200,7 @@ export class McpBridge {
     facade.server.setRequestHandler(CallToolRequestSchema, async (request: any, extra: any) => {
       const authorization = authorizations.find((candidate) =>
         candidate.allowed && candidate.tool === request.params.name &&
-        JSON.stringify(candidate.originalArguments ?? {}) === JSON.stringify(request.params.arguments ?? {}),
+        JSON.stringify(candidate.updatedInput ?? candidate.originalArguments ?? {}) === JSON.stringify(request.params.arguments ?? {}),
       );
       if (!authorization || !allowed.has(authorization.capability)) {
         return { content: [{ type: "text", text: "MCP call was not authorized" }], isError: true };
@@ -232,6 +235,17 @@ export class McpBridge {
     const expected = `Bearer ${this.token}`;
     return supplied.length === expected.length && timingSafeEqual(Buffer.from(supplied), Buffer.from(expected));
   }
+}
+/** Apply a PreToolUse rewrite before the MCP SDK validates tool arguments. */
+function rewrittenBody(body: unknown, authorizations: Authorization[]): unknown {
+  if (Array.isArray(body)) return body.map((message, index) => rewrittenMessage(message, authorizations[index]));
+  return rewrittenMessage(body, authorizations[0]);
+}
+function rewrittenMessage(message: unknown, authorization?: Authorization): unknown {
+  if (!authorization?.allowed || !authorization.updatedInput || !message || typeof message !== "object" || Array.isArray(message)) return message;
+  const request = message as JsonRpcCall;
+  if (request.method !== "tools/call" || request.params?.name !== authorization.tool) return message;
+  return { ...request, params: { ...request.params, arguments: authorization.updatedInput } };
 }
 function correlationKey(session: string, call: string): string { return `${session}\0${call}`; }
 function validHost(host: string | undefined): boolean {

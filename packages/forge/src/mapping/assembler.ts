@@ -121,7 +121,7 @@ export class MessageAssembler {
   private toolStart(update: AcpUpdate): SDKMessage[] {
     const id = update.toolCallId ?? randomUUID();
     const tool = toolIdentity(update);
-    const model = this.model(update.messageId ?? update._meta?.forge?.messageId ?? this.current?.id ?? "forge_message_0");
+    const model = this.model(update.messageId ?? update._meta?.forge?.messageId ?? this.current?.id ?? "forge_message_0", update._meta?.forge?.model);
     model.tools.push({ id, name: tool.name, input: tool.input, emitted: false });
     const messages = this.flushModel(model);
     if (this.options.includePartialMessages) {
@@ -160,9 +160,10 @@ export class MessageAssembler {
   private model(id: string, name?: string): ModelMessage {
     let model = this.models.get(id) ?? (id === "forge_message_0" ? this.current : undefined);
     if (!model) {
-      model = { id, model: name ?? this.options.model ?? "forge", text: "", thinking: "", tools: [], textEmitted: false, thinkingEmitted: false };
+      model = { id, model: name ?? "auto", text: "", thinking: "", tools: [], textEmitted: false, thinkingEmitted: false };
       this.models.set(id, model);
     }
+    if (name) model.model = name;
     this.current = model;
     return model;
   }

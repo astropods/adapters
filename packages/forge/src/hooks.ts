@@ -27,8 +27,17 @@ export class HookDispatcher {
     const results: HookJSONOutput[] = [];
     for (const entry of callbacks) {
       for (const hook of entry.hooks) {
-        const output = await runHook(hook, input, toolUseId, this.signal, entry.timeout);
-        if (output) results.push(output);
+        try {
+          const output = await runHook(hook, input, toolUseId, this.signal, entry.timeout);
+          if (output) results.push(output);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          if (event === "PreToolUse" || entry.onFailure === "block") {
+            results.push({ continue: false, decision: "block", stopReason: `Hook ${event} failed: ${reason}` });
+          } else {
+            logger.warn(`@astropods/adapter-forge ${event} hook failed; continuing: ${reason}`);
+          }
+        }
       }
     }
     return results;

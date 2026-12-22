@@ -65,7 +65,7 @@ export class McpBackend {
 export class McpBackends {
   private readonly map = new Map<string, McpBackend>();
   constructor(configs: Record<string, McpServerConfig>) {
-    for (const [name, config] of Object.entries(configs)) this.map.set(name, new McpBackend(name, config, name === "structured_output" && (config as any).__adapterOwned === true));
+    for (const [name, config] of Object.entries(configs)) this.map.set(name, new McpBackend(name, config, name === "structured_output" || name === "forge_adapter"));
   }
   get(name: string): McpBackend | undefined { return this.map.get(name); }
   get statuses(): McpServerStatus[] { return [...this.map.values()].map((b) => b.status); }

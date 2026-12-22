@@ -13,7 +13,7 @@ export type McpGateInput = {
   readOnlyHint?: boolean;
   signal: AbortSignal;
   /** Aliased/native calls have already passed PreToolUse and forge's gate. */
-  preAuthorized?: boolean;
+  preAuthorized?: boolean | { updatedInput?: Record<string, unknown> };
 };
 export type PermissionDecision = {
   allow: boolean;
@@ -24,11 +24,11 @@ export type PermissionDecision = {
   retry?: boolean;
 };
 export async function gateMcpTool(options: NormalizedOptions, input: McpGateInput): Promise<PermissionDecision> {
-  if (input.preAuthorized) return { allow: true };
   const name = `mcp__${input.server}__${input.tool}`;
   if (matchesAnyRule(options.disallowedTools, name, input.args)) {
     return { allow: false, reason: `Tool ${name} is disallowed by disallowedTools` };
   }
+  if (input.preAuthorized) return { allow: true, updatedInput: typeof input.preAuthorized === "object" ? input.preAuthorized.updatedInput : undefined };
   if (input.internal && input.server === "structured_output" && input.tool === "StructuredOutput") return { allow: true };
   const mode = options.permissionMode;
   if (mode === "bypassPermissions" || matchesAnyRule(options.allowedTools, name, input.args)) {

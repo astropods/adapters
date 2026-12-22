@@ -46,6 +46,10 @@ describe("factory permission order", () => {
     expect((await gateMcpTool(options, { server: "s", tool: "t", args: {}, toolUseId: "id", signal: new AbortController().signal, preAuthorized: true })).allow).toBe(true);
     expect((await gateMcpTool(options, { server: "s", tool: "t", args: {}, toolUseId: "id", signal: new AbortController().signal })).allow).toBe(false);
   });
+  test("pre-authorization never overrides disallowedTools", async () => {
+    const options = normalizeOptions({ permissionMode: "auto", disallowedTools: ["mcp__s__t"] });
+    expect(await gateMcpTool(options, { server: "s", tool: "t", args: {}, toolUseId: "id", signal: new AbortController().signal, preAuthorized: true })).toMatchObject({ allow: false, reason: "Tool mcp__s__t is disallowed by disallowedTools" });
+  });
   test("permissionPrompts none denies even with a canUseTool callback", async () => {
     let called = false;
     const options = normalizeOptions({ permissionPrompts: "none", canUseTool: async () => { called = true; return { behavior: "allow" }; } });

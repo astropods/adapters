@@ -17,6 +17,9 @@ export class FactoryHookServer {
     private readonly environment: QueryEnvironment,
     private readonly signal: AbortSignal,
     private readonly transcriptPath: () => string,
+    private readonly preAuthorized?: (callId: string, input: Record<string, unknown>) => void,
+    private readonly toolOutput?: (callId: string, output: unknown) => void,
+    private readonly stopHandled?: () => void,
   ) {}
   async start(): Promise<void> {
     if (!Object.keys(this.options.hooks ?? {}).length) return;
@@ -83,13 +86,22 @@ export class FactoryHookServer {
     const outputs = await new HookDispatcher(this.options, AbortSignal.any([this.signal, signal])).run(
       callbackEvent as HookInput["hook_event_name"], input, tool.toolUseId, tool.matcher,
     );
-    if (event === "PreToolUse") return preToolDecision(outputs);
+    if (event === "PreToolUse") {
+      const decision = preToolDecision(outputs);
+      if (decision.allow && !decision.block && tool.toolUseId) this.preAuthorized?.(tool.toolUseId, decision.updatedInput ?? tool.input ?? {});
+      return decision;
+    }
     if (event === "PermissionDenied") return denialDecision(outputs);
-    if (event === "Stop") return stopDecision(outputs);
+    if (event === "Stop") {
+      this.stopHandled?.();
+      return stopDecision(outputs);
+    }
     if (event === "PostToolUse") {
+      const updated = updatedToolOutput(outputs, request.tool_response ?? request.output);
+      if (updated !== (request.tool_response ?? request.output) && tool.toolUseId) this.toolOutput?.(tool.toolUseId, updated);
       return {
         additionalContext: contexts(outputs).join("\n") || undefined,
-        updatedToolOutput: updatedToolOutput(outputs, request.tool_response ?? request.output),
+        updatedToolOutput: updated,
         ...stopDecision(outputs),
       };
     }
@@ -107,6 +119,7 @@ export class FactoryHookServer {
       permission_mode: request.permission_mode ?? this.options.permissionMode,
       agent_id: request.agent_id ?? request.agentId ?? request.subagent_id,
       agent_type: request.agent_type ?? request.agentType ?? request.subagent_type ?? request.profile,
+      ...(event === "Stop" ? { stop_hook_active: request.stop_hook_active ?? request.stopHookActive ?? false } : {}),
     };
     if (tool.toolUseId !== undefined) input.tool_use_id = tool.toolUseId;
     if (tool.name !== undefined) input.tool_name = tool.name;

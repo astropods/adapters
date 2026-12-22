@@ -29,7 +29,7 @@ describe("Claude-compatible forge transcripts", () => {
     expect(lines[1].timestamp).toBeString();
     environment.cleanup();
   });
-  test("resume requires the copied forge source and fork carries it into a new id", async () => {
+  test("resume requires forge source and only the Claude rendering is copied for forge to fork", async () => {
     const root = await mkdtemp(join(tmpdir(), "transcript-fork-")); roots.push(root);
     const cwd = join(root, "work"); await mkdir(cwd);
     const options = normalizeOptions({ cwd, env: { CLAUDE_CONFIG_DIR: join(root, "claude") } });
@@ -42,7 +42,8 @@ describe("Claude-compatible forge transcripts", () => {
     await writeFile(layout.forgePath(source), '{"type":"session_start","payload":{}}\n');
     await writeFile(layout.path(source), '{"type":"user","message":{"content":"before"}}\n');
     layout.prepare(target, source, true);
-    expect(await readFile(layout.forgePath(target), "utf8")).toContain("session_start");
+    const { existsSync } = await import("node:fs");
+    expect(existsSync(layout.forgePath(target))).toBe(false);
     expect(await readFile(layout.path(target), "utf8")).toContain("before");
     expect(await readFile(layout.forgePath(source), "utf8")).toContain("session_start");
     environment.cleanup();

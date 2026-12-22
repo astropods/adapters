@@ -37,7 +37,8 @@ export function claudeSessionLayout(options: NormalizedOptions, environment: Que
         const source = join(directory, `${resume}.jsonl`);
         if (!existsSync(source)) throw new Error(`Cannot resume forge session ${resume}: ${source} does not exist beside the copied Claude transcript`);
         if (fork) {
-          copyFileSync(source, join(directory, `${id}.jsonl`));
+          // Forge owns the fork: session/new rewrites lineage and ids, and rejects
+          // a destination that already exists. Only the Claude rendering is copied here.
           const prior = join(project, `${resume}.jsonl`);
           if (existsSync(prior)) copyFileSync(prior, path);
         }

@@ -1,6 +1,7 @@
 import { context, trace, SpanStatusCode, type Span } from "@opentelemetry/api";
 import { getOrCreateAstroTracerProvider } from "@astropods/adapter-core";
 import type { AcpUpdate } from "./acp/types.js";
+import { toolIdentity } from "./mapping/tools.js";
 import type { SDKMessage } from "./types/sdk.js";
 
 const provider = getOrCreateAstroTracerProvider();
@@ -23,6 +24,12 @@ export class ForgeTelemetry {
     }, context.active());
     this.agent = span;
   }
+  beginIteration(): void {
+    if (!this.agent) this.start("");
+  }
+  setInput(input: string): void {
+    this.agent?.setAttribute("input.value", input);
+  }
   update(update: AcpUpdate): void {
     const id = update.messageId ?? update._meta?.forge?.messageId;
     if ((update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") && id && !this.llms.has(id)) {
@@ -44,11 +51,12 @@ export class ForgeTelemetry {
       setUsage(this.agent, this.inputTokens, this.outputTokens, this.cacheRead, this.cacheWrite);
     }
     if (update.sessionUpdate === "tool_call" && update.toolCallId) {
-      const span = tracer.startSpan(`ForgeTool.${update.title ?? update.toolCallId}`, {
+      const tool = toolIdentity(update);
+      const span = tracer.startSpan(`ForgeTool.${tool.name}`, {
         attributes: {
           "openinference.span.kind": "TOOL",
-          "tool.name": update._meta?.forge?.mcp ? `mcp__${update._meta.forge.mcp.server}__${update._meta.forge.mcp.tool}` : update._meta?.forge?.tool?.name ?? update.title ?? "Bash",
-          "tool.parameters": JSON.stringify(update._meta?.forge?.mcp?.arguments ?? update.rawInput ?? {}),
+          "tool.name": tool.name,
+          "tool.parameters": JSON.stringify(tool.input),
         },
       });
       this.tools.set(update.toolCallId, span);

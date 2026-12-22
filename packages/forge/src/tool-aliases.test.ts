@@ -40,11 +40,12 @@ describe("tool aliases and allow-list", () => {
     expect(() => forgeToolConfiguration({ forge: { nativeTools: ["Bash", "demo__slack"] } })).toThrow("mcp__<server>__<tool>");
     expect(() => forgeToolConfiguration({ mcpServers: { forge_adapter: { type: "http", url: "http://localhost:1234" } } })).toThrow("reserved");
   });
-  test("agent definitions drop model and resolve names without mutating input", () => {
+  test("agent definitions drop model, filter native aliases and always offer handback", () => {
     const agent = { description: "review", prompt: "inspect", model: "claude-opus", tools: ["Bash", "Grep"], disallowedTools: ["Read"] };
     expect(forgeAgents({ agents: { reviewer: agent }, toolAliases: factoryAliases })).toEqual({
-      reviewer: { description: "review", prompt: "inspect", tools: ["mcp__factory__bash", "Grep"], disallowedTools: ["mcp__factory__read"] },
+      reviewer: { description: "review", prompt: "inspect", tools: ["Bash", "Grep", "SubagentHandback"], disallowedTools: ["Read"] },
     });
+    expect(forgeToolConfiguration({ agents: { reviewer: agent }, toolAliases: factoryAliases }).toolAliases.SubagentHandback).toEqual({ server: "forge_adapter", tool: "SubagentHandback" });
     expect(agent.model).toBe("claude-opus");
   });
 });

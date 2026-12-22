@@ -8,17 +8,17 @@ import { loadLocalSkills } from "./local-skills.js";
 import { forgeSpawnLimits } from "./factory-options.js";
 import { forgeAgents } from "./tool-aliases.js";
 import { reservedToolServer } from "./reserved-tools.js";
-import { compactBoundary } from "./message-extensions.js";
+import { assistantError, compactBoundary } from "./message-extensions.js";
 import type { AcpContentBlock, AcpPromptResult, AcpUpdate } from "./acp/types.js";
 import { AbortError, ForgeProcessError } from "./errors.js";
 import { createQueryEnvironment, newestSessionForCwd, type QueryEnvironment } from "./environment.js";
 import { HookDispatcher, contexts, stopDecision } from "./hooks.js";
 import { MessageAssembler, usageCost } from "./mapping/assembler.js";
 import { toolIdentity } from "./mapping/tools.js";
-import { readSubagentMessages } from "./mapping/subagents.js";
+import { readSessionSideUsage, readSubagentMessages } from "./mapping/subagents.js";
 import { McpBackends } from "./mcp/backends.js";
 import { McpBridge } from "./mcp/bridge.js";
-import { normalizeOptions, type NormalizedOptions } from "./options.js";
+import { normalizeOptions, warnModelIgnored, type NormalizedOptions } from "./options.js";
 import { acpOutcome, gateAcpPermission } from "./permissions.js";
 import { StructuredOutputCapture, STRUCTURED_OUTPUT_PROMPT } from "./structured-output.js";
 import { ForgeTelemetry } from "./telemetry.js";
@@ -103,7 +103,9 @@ export class ForgeQuery implements Query {
     if (reserved) servers[reserved.name] = reserved;
     if (structured.config) servers[structured.config.name] = structured.config;
     const backends = new McpBackends(servers);
-    this.bridge = new McpBridge(this.options, this.environment, backends, ({ callId }) => this.preAuthorizedCalls.has(callId));
+    this.bridge = new McpBridge(this.options, this.environment, backends, ({ callId }) => this.preAuthorizedCalls.has(callId)
+      ? { updatedInput: this.hookUpdatedInputs.get(callId) }
+      : false);
     this.bridge.onResult = (_session, call, result, updatedInput, permissionDenied) => {
       if (updatedInput) this.updatedToolInputs.set(call, updatedInput);
       if (permissionDenied) this.permissionDeniedCalls.add(call);
@@ -170,11 +172,7 @@ export class ForgeQuery implements Query {
     await this.client?.setMode(mode);
   }
   async setModel(model?: string): Promise<void> {
-    if (model) {
-      await this.ensureStarted();
-      await this.client?.setModel(model);
-      this.options.model = model;
-    }
+    warnModelIgnored(model !== undefined);
   }
   async setMaxThinkingTokens(maxThinkingTokens: number | null): Promise<void> {
     await this.ensureStarted();
@@ -187,8 +185,7 @@ export class ForgeQuery implements Query {
     return { commands: [], agents: [], output_style: "default", available_output_styles: ["default"], models: await this.supportedModels(), account: await this.accountInfo(), ...({ system: init } as any) };
   }
   async supportedModels(): Promise<ModelInfo[]> {
-    const current = this.options.model;
-    return [{ value: current ?? "default", displayName: current ?? "Forge default", description: "The model configured for this forge session", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] }];
+    return [{ value: "auto", displayName: "Auto", description: "Forge chooses the model", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] }];
   }
   async supportedCommands(): Promise<[]> { return []; }
   async mcpServerStatus(): Promise<McpServerStatus[]> {
@@ -237,8 +234,19 @@ export class ForgeQuery implements Query {
     try {
       this.hooks = new HookDispatcher(this.options, this.permissionController.signal);
       await this.bridge!.start();
-      this.factoryHooks = new FactoryHookServer(this.options, this.environment, this.permissionController.signal, () => this.client?.sessionId ? this.transcripts.path(this.client.sessionId) : "");
+      this.factoryHooks = new FactoryHookServer(this.options, this.environment, this.permissionController.signal,
+        () => this.client?.sessionId ? this.transcripts.path(this.client.sessionId) : "",
+        (callId, input) => {
+          this.preAuthorizedCalls.add(callId);
+          this.hookUpdatedInputs.set(callId, input);
+        },
+        (callId, output) => { this.hookToolOutputs.set(callId, output); },
+        () => { this.httpStopHandled = true; });
       await this.factoryHooks.start();
+      // Forge interpolates these for its in-process alias transport too. Explicit
+      // root values keep placeholders out of hook/bridge correlation headers.
+      this.environment.env.FORGE_AGENT_PROFILE ??= "root";
+      this.environment.env.FORGE_FROM ??= "";
       this.client = new ForgeAcpClient(this.options, this.environment, {
         update: (update) => this.onUpdate(update),
         permission: async (request) => {
@@ -261,10 +269,13 @@ export class ForgeQuery implements Query {
       if (targetSession && sessionId !== targetSession) throw new Error(`forge returned ${sessionId} instead of requested session ${targetSession}`);
       if (targetSession && !resume) this.transcripts.prepare(targetSession);
       this.assembler.setSession(sessionId);
+      // The AGENT span exists before init is exposed: Factory resolves its trace URL
+      // from that message, before the first model chunk arrives.
+      this.telemetry.start("");
       this.telemetry.setSession(sessionId);
+      this.telemetry.setModel("auto");
       const init = await this.initializationMessage();
       this.emit(init);
-      this.telemetry.setModel(this.options.model ?? "auto");
       // SessionStart is emitted by forge over HTTP (startup/resume/compact). The
       // local callback remains for non-tool SDK events only, so do not duplicate it here.
       for (;;) {
@@ -278,7 +289,8 @@ export class ForgeQuery implements Query {
           break;
         }
         this.currentPrompt = promptText(next);
-        this.telemetry.start(this.currentPrompt);
+        this.telemetry.beginIteration();
+        this.telemetry.setInput(this.currentPrompt);
         await this.runPrompt(next);
         this.telemetry.end();
         if (!channelActive(this.options) && this.inputDone && this.inputQueue.length === 0) break;
@@ -310,10 +322,15 @@ export class ForgeQuery implements Query {
     const additions = [this.sessionStartContext, contexts(blocked).join("\n") || undefined, this.options.outputFormat ? STRUCTURED_OUTPUT_PROMPT : undefined].filter((value): value is string => !!value);
     this.sessionStartContext = undefined;
     const prompt = toAcpPrompt(input, additions.join("\n\n") || undefined);
+    this.httpStopHandled = false;
     await this.awaitPrompt(this.client!.prompt(prompt));
     let rpcError: string | undefined;
     let stopHookActive = false;
     for (let stopAttempts = 0; stopAttempts < 32; stopAttempts++) {
+      if (this.httpStopHandled) {
+        this.httpStopHandled = false;
+        break;
+      }
       await this.drainUpdates();
       const stopped = await this.hooks!.run("Stop", this.hookInput("Stop", { stop_hook_active: stopHookActive }) as HookInput);
       const decision = stopDecision(stopped);
@@ -331,10 +348,17 @@ export class ForgeQuery implements Query {
       const code = (promptFailure as { code?: number }).code;
       if (code === -32603 && this.client!.peer.process.exitCode === null) {
         rpcError = promptFailure instanceof Error ? promptFailure.message : String(promptFailure);
+        this.emit(assistantError(this.client!.sessionId!, promptFailure));
         this.promptResult = { stopReason: "end_turn", _meta: { forge: { status: "error" } } };
       } else throw promptFailure;
     }
     if (this.controller.signal.aborted) throw new AbortError();
+    await this.drainUpdates();
+    await this.projectRootSideUsage();
+    this.enforceBudget();
+    // An Agent's terminal ACP update can precede its child's durable report. Let
+    // the child reader finish before usage and the final result freeze.
+    await this.waitForAgentResults();
     const resultMessage = this.assembler.result(this.promptResult!, promptStarted, Date.now() - promptStarted, this.budgetExceeded, this.structured.value, rpcError ? [rpcError] : undefined);
     let finalMessage = resultMessage;
     if (this.options.outputFormat && this.structured.value === undefined && resultMessage.type === "result" && resultMessage.subtype === "success") {
@@ -394,21 +418,21 @@ export class ForgeQuery implements Query {
     if (update.sessionUpdate === "tool_call" && id) {
       this.lastToolUpdates.set(id, { ...update, _meta: { ...update._meta, forge: { ...update._meta?.forge, tool: update._meta?.forge?.tool ? { ...update._meta.forge.tool, name: toolIdentity(update).name } : update._meta?.forge?.tool } } });
       this.toolStartedAt.set(id, Date.now());
-      this.trackAgent(id);
+      if (toolIdentity(update).name === "Agent") this.trackAgent(id);
     }
     const started = id ? this.lastToolUpdates.get(id) : undefined;
     const isTerminal = update.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed");
     const result = isTerminal && (meta?.mcp || (started && toolIdentity(started).mcp))
-      ? this.bridge?.takeResult(this.client?.sessionId ?? "", id)
+      ? this.hookToolOutputs.has(id) ? this.hookToolOutputs.get(id) : this.bridge?.takeResult(this.client?.sessionId ?? "", id)
       : undefined;
-    if (isTerminal && result?.isError && started && this.permissionDeniedCalls.has(id)) this.assembler.recordDenial(started);
-    if (isTerminal && started && toolIdentity(started).name === "Agent") this.trackAgent(id, update);
+    if (isTerminal && typeof result === "object" && result !== null && "isError" in result && result.isError && started && this.permissionDeniedCalls.has(id)) this.assembler.recordDenial(started);
+    if (isTerminal && started && toolIdentity(started).name === "Agent") {
+      this.completedAgentCalls.add(id);
+      this.trackAgent(id, update);
+    }
     if (update.sessionUpdate === "usage_update") {
       this.cost += usageCost(update);
-      if (this.options.maxBudgetUsd !== undefined && this.cost >= this.options.maxBudgetUsd && !this.budgetExceeded) {
-        this.budgetExceeded = true;
-        this.client?.interrupt();
-      }
+      this.enforceBudget();
     }
     const updated = id && started ? this.bridge?.takeUpdatedInput(this.client?.sessionId ?? "", id) : undefined;
     if (updated && started) {
@@ -426,11 +450,32 @@ export class ForgeQuery implements Query {
       this.emit(message);
     }
   }
+  private enforceBudget(): void {
+    if (this.options.maxBudgetUsd !== undefined && this.cost >= this.options.maxBudgetUsd && !this.budgetExceeded) {
+      this.budgetExceeded = true;
+      this.client?.interrupt();
+    }
+  }
+  private async waitForAgentResults(): Promise<void> {
+    while (this.agentPolls.size && !this.closing) {
+      await Promise.allSettled([...this.agentPolls.values()]);
+    }
+  }
+  private async projectRootSideUsage(): Promise<void> {
+    const sessionId = this.client?.sessionId;
+    if (!sessionId) return;
+    const projected = await readSessionSideUsage(this.environment.sessionDir, sessionId, this.rootSideCursor, this.options.includePartialMessages);
+    this.rootSideCursor = Math.max(this.rootSideCursor, projected.lastSeq);
+    this.assembler.addExternalUsage(projected.usages);
+    this.cost += projected.cost;
+    for (const message of projected.messages) this.emit(message);
+  }
   private trackAgent(callId: string, terminal?: AcpUpdate): void {
     if (this.agentPolls.has(callId)) return;
     const poll = (async () => {
       let final = false;
-      for (let attempt = 0; attempt < 500 && !final; attempt++) {
+      let terminalSeen = terminal !== undefined;
+      for (let attempt = 0; !final && !this.closing; attempt++) {
         const sessionId = this.client?.sessionId;
         if (!sessionId) return;
         const after = this.subagentCursors.get(callId) ?? 0;
@@ -439,21 +484,21 @@ export class ForgeQuery implements Query {
         this.subagentCursors.set(callId, projected.lastSeq);
         this.assembler.addExternalUsage(projected.usages);
         this.cost += projected.cost;
+        this.enforceBudget();
         for (const message of projected.messages) this.emit(message);
         if (projected.agentId) this.agentIds.set(callId, projected.agentId);
 
         final = projected.result !== undefined;
+        terminalSeen ||= this.completedAgentCalls.has(callId);
         if (final) {
-          if (terminal) this.emit(this.assembler.agentToolResult(callId, this.agentResult(projected.result!)));
+          this.emit(this.assembler.agentToolResult(callId, this.agentResult(projected.result!)));
           break;
         }
-        if (terminal) {
-          // Terminal ACP arrived before the child's report/session_end became
-          // visible. Briefly poll the durable file rather than return a raw string.
-          await delay(10);
-        } else break;
+        // A separate forge process may run for a long turn. Keep projecting its
+        // usage while the parent waits, not only when the Agent result arrives.
+        await delay(terminalSeen ? 10 : 50);
       }
-      if (terminal && !final) {
+      if (!final) {
         const sessionId = this.client?.sessionId;
         const projected = sessionId ? await readSubagentMessages(this.environment.sessionDir, sessionId, callId, this.subagentCursors.get(callId) ?? 0, undefined, this.options.includePartialMessages) : undefined;
         if (projected?.result) {
@@ -462,7 +507,7 @@ export class ForgeQuery implements Query {
           for (const message of projected.messages) this.emit(message);
           this.emit(this.assembler.agentToolResult(callId, this.agentResult(projected.result)));
         } else {
-          const text = String(terminal.rawOutput?.output ?? "");
+          const text = String(terminal?.rawOutput?.output ?? "");
           this.emit(this.assembler.agentToolResult(callId, { agentId: this.agentIds.get(callId) ?? callId, content: text }));
         }
       }
@@ -489,8 +534,13 @@ export class ForgeQuery implements Query {
   private readonly updatedToolInputs = new Map<string, Record<string, unknown>>();
   private readonly permissionDeniedCalls = new Set<string>();
   private readonly preAuthorizedCalls = new Set<string>();
+  private readonly hookUpdatedInputs = new Map<string, Record<string, unknown>>();
+  private readonly hookToolOutputs = new Map<string, unknown>();
+  private httpStopHandled = false;
+  private rootSideCursor = 0;
   private readonly subagentCursors = new Map<string, number>();
   private readonly agentPolls = new Map<string, Promise<void>>();
+  private readonly completedAgentCalls = new Set<string>();
   private readonly agentIds = new Map<string, string>();
   private readonly toolStartedAt = new Map<string, number>();
   private async initializationMessage(): Promise<SDKSystemMessage> {
@@ -498,7 +548,7 @@ export class ForgeQuery implements Query {
       if (!this.client?.sessionId) throw new Error("forge session is not initialized");
       return {
         type: "system", subtype: "init", session_id: this.client.sessionId, uuid: randomUUID(),
-        cwd: this.options.cwd, model: this.options.model ?? "default", tools: ["Bash", "Edit", "Read", "WebSearch", ...this.bridge!.backends.tools],
+        cwd: this.options.cwd, model: "auto", tools: ["Bash", "Edit", "Read", "WebSearch", ...this.bridge!.backends.tools],
         mcp_servers: this.bridge!.backends.statuses.map((s) => ({ name: s.name, status: s.status })),
         permissionMode: this.options.permissionMode, apiKeySource: "none", claude_code_version: this.client.initializeResult?.agentInfo?.version ?? "unknown",
         slash_commands: [], output_style: "default", skills: this.localSkills.map((skill) => skill.qualified),

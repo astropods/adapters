@@ -4,6 +4,10 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, writ
 
 const scenario = process.env.FAKE_FORGE_SCENARIO ?? "text";
 const args = process.argv.slice(2);
+if (process.env.FAKE_FORGE_RUNTIME_FILE) {
+  const { writeFileSync: recordRuntime } = await import("node:fs");
+  recordRuntime(process.env.FAKE_FORGE_RUNTIME_FILE, JSON.stringify({ runtimeMarker: process.env.FAKE_FORGE_RUNTIME_MARKER, execPath: process.execPath, from: process.env.FORGE_FROM, profile: process.env.FORGE_AGENT_PROFILE }));
+}
 if (args[0] === "mcp") {
   await mcpCommand(args.slice(1));
   process.exit(0);
@@ -108,6 +112,19 @@ async function playPrompt(request: any): Promise<void> {
   counter = turn;
   if (counterFile) await Bun.write(counterFile, JSON.stringify(Object.fromEntries(turnCounts)));
   if (scenario === "rpc-error") return errorReply(request.id, -32603, "scripted turn failure");
+  if (scenario === "http-stop") {
+    const stop = await factoryHook("Stop", { sessionId, stop_hook_active: turn > 1 });
+    if (stop.block) return finishPrompt(request, `msg_${turn}_1`, "hook_stopped");
+    if (stop.context) {
+      update({ sessionUpdate: "agent_message_chunk", messageId: `msg_${turn}_1`, content: { type: "text", text: turn === 1 ? "continued" : "finished" } });
+      if (turn === 1) {
+        // Forge owns the continuation after an HTTP block; the adapter must not
+        // issue a duplicate local Stop callback or a second prompt itself.
+        reply(request.id, { stopReason: "end_turn", _meta: { forge: { status: "done", turns: 2 } } });
+        return;
+      }
+    }
+  }
   if (scenario === "structured") {
     const output = await mcpCall("structured_output", "StructuredOutput", { value: { answer: "structured answer" } }, "call_structured_1");
     update({ sessionUpdate: "tool_call", toolCallId: "call_structured_1", messageId: `msg_${turn}_1`, title: "StructuredOutput", kind: "other", status: "pending", rawInput: { command: "forge mcp call structured_output StructuredOutput" }, _meta: { forge: { mcp: { server: "structured_output", tool: "StructuredOutput", arguments: { value: { answer: "structured answer" } } } } } });
@@ -125,14 +142,16 @@ async function playPrompt(request: any): Promise<void> {
       }
     }
   }
-  const useTools = ["tool", "permission-allow", "permission-deny", "mcp", "partial", "client-hook", "hook-failure", "compact-hooks"].includes(scenario);
-  const text = scenario === "text" ? "hello from forge" : scenario === "multi-turn" ? `answer ${turn}` : scenario === "structured" ? "structured answer" : "tool finished";
+  const useTools = ["tool", "permission-allow", "permission-deny", "mcp", "partial", "client-hook", "hook-failure", "compact-hooks", "subagent"].includes(scenario);
+  const text = scenario === "text" ? "hello from forge" : scenario === "multi-turn" ? `answer ${turn}` : scenario === "structured" ? "structured answer" : scenario === "http-stop" ? "finished" : "tool finished";
   const messageId = `msg_${turn}_1`;
   update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
   if (useTools) {
     const isMcp = scenario === "mcp";
-    const id = isMcp ? "call_mcp_1" : "call_bash_1";
-    let tool = isMcp ? { name: "Bash", input: { command: "forge mcp call demo echo '{\"text\":\"hi\"}'" } } : { name: "Bash", input: { command: "printf forged" } };
+    const isAgent = scenario === "subagent";
+    const id = isMcp ? "call_mcp_1" : isAgent ? "call_agent_1" : "call_bash_1";
+    let tool = isMcp ? { name: "Bash", input: { command: "forge mcp call demo echo '{\"text\":\"hi\"}'" } } : isAgent ? { name: "Agent", input: { prompt: "review" } } : { name: "Bash", input: { command: "printf forged" } };
+    let mcpInput = { text: "hi" };
     if (scenario === "client-hook" || scenario === "mcp" || scenario === "hook-failure" || scenario === "compact-hooks") {
       if (scenario === "hook-failure") {
         await factoryHook("PreToolUse", { sessionId, toolCallId: id, tool: "Bash", input: tool.input, callId: id });
@@ -146,7 +165,10 @@ async function playPrompt(request: any): Promise<void> {
         return finishPrompt(request, messageId);
       }
       const decision = await factoryHook("PreToolUse", { sessionId, toolCallId: id, tool: "Bash", input: tool.input, callId: id });
-      if (decision.updatedInput) tool = { ...tool, input: decision.updatedInput };
+      if (decision.updatedInput) {
+        tool = { ...tool, input: decision.updatedInput };
+        if (isMcp && "text" in decision.updatedInput) mcpInput = { text: String(decision.updatedInput.text) };
+      }
       if (decision.block) {
         update({ sessionUpdate: "tool_call", toolCallId: id, messageId, title: tool.input.command, kind: "execute", status: "pending", rawInput: tool.input, _meta: { forge: { tool } } });
         await factoryHook("PermissionDenied", { sessionId, callId: id, tool: "Bash", input: tool.input, reason: decision.reason, exit_code: 126 });
@@ -156,9 +178,20 @@ async function playPrompt(request: any): Promise<void> {
     }
     update({
       sessionUpdate: "tool_call", toolCallId: id, messageId, title: tool.input.command, kind: "execute", status: "pending", rawInput: tool.input,
-      _meta: { forge: { tool, ...(isMcp ? { mcp: { server: "demo", tool: "echo", arguments: { text: "hi" } } } : {}) } },
+      _meta: { forge: { model: "stub-model", tool, ...(isMcp ? { mcp: { server: "demo", tool: "echo", arguments: { text: "hi" } } } : {}) } },
     });
-    if (scenario === "permission-allow" || scenario === "permission-deny") {
+    if (isAgent) {
+      const child = "22222222-2222-4222-8222-222222222222";
+      const events = [
+        { ts: new Date().toISOString(), type: "session_start", seq: 0, payload: { parent_session: sessionId, parent_call: id, agent_type: "reviewer" } },
+        { type: "model_msg", seq: 1, payload: { id: "child_model_1", model: "global.zai.glm-5.3", usage: { input: 100, output: 10 }, parts: [{ type: "text", text: "child working" }] } },
+      ];
+      writeFileSync(join(process.env.FORGE_SESSION_DIR!, `${child}.jsonl`), events.map((event) => JSON.stringify(event)).join("\n") + "\n");
+      await Bun.sleep(250);
+      appendFileSync(join(process.env.FORGE_SESSION_DIR!, `${child}.jsonl`), JSON.stringify({ type: "model_msg", seq: 2, payload: { id: "child_model_2", model: "global.moonshotai.kimi-k3.1", usage: { input: 200, output: 20 }, parts: [] } }) + "\n");
+      appendFileSync(join(process.env.FORGE_SESSION_DIR!, `${child}.jsonl`), JSON.stringify({ ts: new Date().toISOString(), type: "report", seq: 3, payload: { status: "done", summary: "child complete", turns: 2 } }) + "\n");
+      update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", rawOutput: { exitCode: 0, output: "child complete" } });
+    } else if (scenario === "permission-allow" || scenario === "permission-deny") {
       const permissionId = `permission_${turn}`;
       send({
         jsonrpc: "2.0", id: permissionId, method: "session/request_permission",
@@ -173,12 +206,13 @@ async function playPrompt(request: any): Promise<void> {
         update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "failed", rawOutput: { exitCode: 126, output: answer.result?._meta?.forge?.reason ?? "denied" } });
       } else update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", rawOutput: { exitCode: 0, output: "forged" } });
     } else if (isMcp && hasMcpServer("demo")) {
-      const output = await mcpCall("demo", "echo", { text: "hi" }, id);
+      const output = await mcpCall("demo", "echo", mcpInput, id);
       update({ sessionUpdate: "tool_call_update", toolCallId: id, status: output.isError ? "failed" : "completed", rawOutput: { exitCode: output.isError ? 1 : 0, output: output.content?.map((b: any) => b.text ?? JSON.stringify(b)).join("\n") ?? "" } });
     } else update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", rawOutput: { exitCode: 0, output: "forged" } });
     if (scenario === "client-hook" || scenario === "mcp" || scenario === "hook-failure" || scenario === "compact-hooks") {
       const failed = scenario === "hook-failure";
-      const post = await factoryHook("PostToolUse", { sessionId, callId: id, tool: "Bash", input: tool.input, tool_response: failed ? "failure" : "forged", output: failed ? "failure" : "forged", exit_code: failed ? 1 : 0, duration_ms: 12 });
+      const originalOutput = isMcp ? mcpInput.text : failed ? "failure" : "forged";
+      const post = await factoryHook("PostToolUse", { sessionId, callId: id, tool: "Bash", input: tool.input, tool_response: originalOutput, output: originalOutput, exit_code: failed ? 1 : 0, duration_ms: 12 });
       if (post.updatedToolOutput !== undefined) update({ sessionUpdate: "tool_call_update", toolCallId: id, status: failed ? "failed" : "completed", rawOutput: { exitCode: failed ? 1 : 0, output: post.updatedToolOutput } });
       const batch = await factoryHook("PostToolBatch", { sessionId, callId: id, tool: "Bash", input: tool.input, agent_id: "", agent_type: "root" });
       if ((batch.block || batch.continue === false) && scenario !== "compact-hooks") return finishPrompt(request, messageId, "hook_stopped");
@@ -231,6 +265,7 @@ async function mcpCall(server: string, tool: string, args: Record<string, unknow
   const config = JSON.parse(readFileSync(join(process.env.FORGE_HOME!, "config.json"), "utf8"));
   const entry = config.mcpServers[server];
   process.env.FORGE_PARENT_SESSION = sessionId;
+  process.env.FORGE_FROM = process.env.FAKE_FORGE_CHILD_SESSION ?? "";
   process.env.FORGE_PARENT_CALL = callId;
   const headers = Object.fromEntries(Object.entries(entry.headers as Record<string, string>).map(([name, value]) => [name, value.replace(/\$\{([^}]+)\}/g, (_, key) => process.env[key] ?? "")]));
   const response = await fetch(entry.url, {

@@ -11,6 +11,8 @@ describe("OTel wire", () => {
     const endpoint = collector.start().url;
     const run = await runScenario("telemetry.ts", { OTEL_EXPORTER_OTLP_ENDPOINT: endpoint, ASTRO_AGENT_NAME: "forge-test", ASTRO_AGENT_BUILD: "test-build" });
     expect(run.exitCode, run.stderr).toBe(0);
+    expect(run.result.agentAtInit).toMatchObject({ recording: true });
+    expect(run.result.agentAtInit.traceId).toMatch(/^[0-9a-f]{32}$/);
     const spans = collector.requests.flatMap((request) => decodeOtlpRequest(request.body));
     const kinds = spans.map((span) => span.attributes["openinference.span.kind"]);
     expect(kinds).toContain("AGENT");

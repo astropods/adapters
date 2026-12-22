@@ -37,7 +37,8 @@ export function forgeToolConfiguration(options: Options): ForgeToolConfiguration
       throw new Error(`${name} is reserved for an adapter-hosted tool and cannot be aliased elsewhere`);
     }
     const needed = requested.has(name) || explicit !== undefined || (name === "StructuredOutput" && options.outputFormat !== undefined)
-      || (name === "Skill" && (options.skills === "all" || (options.skills?.length ?? 0) > 0));
+      || (name === "Skill" && (options.skills === "all" || (options.skills?.length ?? 0) > 0))
+      || (name === "SubagentHandback" && options.agents !== undefined);
     if (needed) add(name, target);
   }
   for (const [name, target] of Object.entries(options.toolAliases ?? {})) {
@@ -88,8 +89,10 @@ export function forgeAgents(options: Options): Record<string, Record<string, unk
     const { model: _model, tools, disallowedTools, ...rest } = definition;
     return [name, {
       ...rest,
-      ...(tools ? { tools: tools.map((tool) => resolvedToolRule(tool, options)) } : {}),
-      ...(disallowedTools ? { disallowedTools: disallowedTools.map((tool) => resolvedToolRule(tool, options)) } : {}),
+      // Forge filters its model-visible alias names here, not MCP target identities.
+      // Hooks and SDK messages still expose the resolved MCP identity.
+      ...(tools ? { tools: [...new Set([...tools, "SubagentHandback"])] } : { tools: ["SubagentHandback"] }),
+      ...(disallowedTools ? { disallowedTools } : {}),
     }];
   }));
 }

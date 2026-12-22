@@ -54,19 +54,15 @@ describe("additional query behavior", () => {
     const messages = await collect(query({ prompt: "hello", options: w.options({ outputFormat: { type: "json_schema", schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] } } }) }));
     expect(messages.at(-1)).toMatchObject({ subtype: "success", structured_output: { answer: "structured answer" } });
   });
-  test("setModel before iteration initializes the session", async () => {
+  test("setModel is a lazy no-op and only auto is advertised", async () => {
     const w = await world("text"); worlds.push(w);
-    const q = query({ prompt: "hello", options: w.options({ model: "changed-model" }) });
-    await q.setModel("changed-model");
+    const q = query({ prompt: "hello", options: w.options({ model: "ignored-claude" }) });
+    await q.setModel("different-claude");
+    await q.setModel();
+    expect(await q.supportedModels()).toEqual([{ value: "auto", displayName: "Auto", description: "Forge chooses the model", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] }]);
     const messages = await collect(q);
-    expect(messages[0]).toMatchObject({ type: "system", subtype: "init" });
+    expect(messages[0]).toMatchObject({ type: "system", subtype: "init", model: "auto" });
     expect(messages.at(-1)).toMatchObject({ type: "result", subtype: "success" });
-  });
-  test("a different model is rejected without changing the session model", async () => {
-    const w = await world("text"); worlds.push(w);
-    const q = query({ prompt: "hello", options: w.options() });
-    await expect(q.setModel("different-model")).rejects.toThrow("not supported");
-    q.close();
   });
   test("close is idempotent", async () => {
     const w = await world("text"); worlds.push(w);

@@ -1,4 +1,4 @@
-import { open, readdir, stat } from "node:fs/promises";
+import { open, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { SDKMessage } from "../types/sdk.js";
@@ -6,8 +6,30 @@ import type { ForgeUsage } from "../acp/types.js";
 import { emptyUsage, usageTotals } from "./result.js";
 import { messageDelta, messageStart, MESSAGE_STOP } from "./stream-events.js";
 
-const TAIL_BYTES = 256 * 1024;
 const SIDE_CALLS = new Set(["rules_judge", "rule_judge", "approval_judge", "approval_rules", "session_name", "approval_summary"]);
+export type UsageProjection = { messages: SDKMessage[]; usages: { usage: ForgeUsage; model?: string }[]; cost: number; lastSeq: number };
+/** Project root judge/other priced side calls without treating root as a child Agent. */
+export async function readSessionSideUsage(
+  sessionDir: string,
+  sessionId: string,
+  afterSeq = 0,
+  includePartial = false,
+): Promise<UsageProjection> {
+  const events = await readEvents(join(sessionDir, `${sessionId}.jsonl`));
+  const messages: SDKMessage[] = [];
+  const usages: { usage: ForgeUsage; model?: string }[] = [];
+  let lastSeq = afterSeq;
+  for (const event of events) {
+    const seq = Number(event.seq ?? 0);
+    if (!SIDE_CALLS.has(event.type)) continue;
+    if (seq <= afterSeq) continue;
+    lastSeq = Math.max(lastSeq, seq);
+    const projected = modelMessages(event, sessionId, null, includePartial);
+    messages.push(...projected.messages);
+    if (projected.usage) usages.push({ usage: projected.usage, model: event.payload?.model });
+  }
+  return { messages, usages, cost: usageTotals(usages).cost, lastSeq };
+}
 export type SubagentProjection = {
   messages: SDKMessage[];
   lastSeq: number;
@@ -46,7 +68,7 @@ export async function readSubagentMessages(
     agentType ??= typeof start.agent_type === "string" ? start.agent_type : typeof start.subagent_type === "string" ? start.subagent_type : typeof start.profile === "string" ? start.profile : start.label;
     const startedAt = Date.parse(first.ts ?? "") || Date.now();
     if (afterSeq === 0) messages.push(taskStarted(sessionId, parentCall, start, first.ts));
-    const events = await readTail(path);
+    const events = await readEvents(path);
     let completed = false;
     for (const event of events) {
       const seq = Number(event.seq ?? 0);
@@ -92,7 +114,7 @@ export async function readSubagentMessages(
   }
   return { messages, lastSeq, usages, cost: usageTotals(usages).cost, agentId, agentType, result };
 }
-function modelMessages(event: any, sessionId: string, parentCall: string, includePartial: boolean): { messages: SDKMessage[]; usage?: ForgeUsage } {
+function modelMessages(event: any, sessionId: string, parentCall: string | null, includePartial: boolean): { messages: SDKMessage[]; usage?: ForgeUsage } {
   const payload = event.payload ?? {};
   const id = String(payload.id ?? event.msg_id ?? `forge_${sessionId}_${event.seq}`);
   const model = String(payload.model ?? "forge");
@@ -110,7 +132,7 @@ function modelMessages(event: any, sessionId: string, parentCall: string, includ
   };
   const parts = Array.isArray(payload.parts) ? payload.parts : Array.isArray(payload.content) ? payload.content : [];
   const messages: SDKMessage[] = [];
-  if (includePartial && SIDE_CALLS.has(event.type)) {
+  if (includePartial) {
     const partial: SDKMessage = {
       type: "stream_event", event: messageStart({ id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: anthropic } as any),
       parent_tool_use_id: parentCall, uuid: randomUUID(), session_id: sessionId,
@@ -183,25 +205,38 @@ function numeric(value: unknown): number { return typeof value === "number" && N
 async function readFirst(path: string): Promise<any> {
   const handle = await open(path, "r");
   try {
-    const buffer = Buffer.alloc(65_536);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return JSON.parse(buffer.toString("utf8", 0, bytesRead).split("\n", 1)[0]);
+    // System prompts and tool declarations can make session_start exceed 64 KiB.
+    // Read to its newline instead of truncating JSON and losing the whole child.
+    const buffer = Buffer.alloc(64 * 1024);
+    let text = "";
+    let position = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+      if (!bytesRead) break;
+      position += bytesRead;
+      text += buffer.toString("utf8", 0, bytesRead);
+      const newline = text.indexOf("\n");
+      if (newline >= 0) return JSON.parse(text.slice(0, newline));
+    }
+    return JSON.parse(text);
   } finally { await handle.close(); }
 }
-async function readTail(path: string): Promise<any[]> {
-  let handle: Awaited<ReturnType<typeof open>> | undefined;
+async function readEvents(path: string): Promise<any[]> {
   try {
-    const info = await stat(path);
-    const size = Math.min(info.size, TAIL_BYTES);
-    const start = info.size - size;
-    handle = await open(path, "r");
-    const buffer = Buffer.alloc(size);
-    await handle.read(buffer, 0, size, start);
-    const text = buffer.toString("utf8");
+    const text = await readFile(path, "utf8");
     const lines = text.split("\n").filter(Boolean);
-    if (start > 0) lines.shift();
-    return lines.flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } });
-  } catch { return []; }
-  finally { await handle?.close(); }
+    return lines.flatMap((line, index) => {
+      try { return [JSON.parse(line)]; }
+      catch {
+        // A writer may have appended a partial final line. Earlier corrupt lines
+        // remain visible to the caller instead of moving the cursor past usage.
+        if (index === lines.length - 1) return [];
+        throw new Error(`Invalid forge transcript JSON at ${path}:${index + 1}`);
+      }
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
 }
 export { emptyUsage };

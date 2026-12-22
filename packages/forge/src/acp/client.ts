@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { resolveForgeBinary } from "../binary.js";
+import { forgeJavaScriptRuntime, resolveForgeBinary } from "../binary.js";
 import { ForgeVersionError } from "../errors.js";
 import type { QueryEnvironment } from "../environment.js";
 import type { NormalizedOptions } from "../options.js";
@@ -33,7 +33,7 @@ export class ForgeAcpClient {
     private readonly handlers: AcpClientHandlers,
   ) {
     const binary = resolveForgeBinary(options);
-    const command = binary.endsWith(".js") ? process.execPath : binary;
+    const command = binary.endsWith(".js") ? forgeJavaScriptRuntime(environment.env) : binary;
     const args = binary.endsWith(".js") ? [binary, "acp"] : ["acp"];
     this.child = spawn(command, args, {
       cwd: options.cwd,
@@ -87,10 +87,6 @@ export class ForgeAcpClient {
   async setMode(mode: PermissionMode): Promise<void> {
     const forgeMode = { default: "strict", acceptEdits: "strict", bypassPermissions: "yolo", plan: "plan", dontAsk: "strict", auto: "safe-yolo" }[mode];
     await this.peer.request("session/set_mode", { sessionId: this.requiredSession(), modeId: forgeMode });
-  }
-  async setModel(model: string): Promise<void> {
-    if (model === this.options.model) return;
-    throw Object.assign(new Error("forge chooses the model at session start; changing it mid-session is not supported"), { code: -32602 });
   }
   async setEffort(value: string): Promise<void> {
     await this.peer.request("session/set_config_option", {

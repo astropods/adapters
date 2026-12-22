@@ -14,6 +14,8 @@ import type { McpServerConfig } from "./types/sdk.js";
 
 const LINEAGE = [
   "FORGE_PARENT_SESSION",
+  "FORGE_FROM",
+  "FORGE_AGENT_PROFILE",
   "FORGE_SPAWN_TICKET",
   "FORGE_DEPTH",
   "FORGE_TREE_ROOT",

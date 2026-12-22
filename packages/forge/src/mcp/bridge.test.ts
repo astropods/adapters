@@ -31,6 +31,11 @@ describe("MCP bridge security", () => {
     expect(good.status).toBe(200);
     expect(seen[0]).toMatchObject({ toolUseID: "parent_call_42" });
     expect(bridge.takeResult("session_1", "parent_call_42")).toMatchObject({ content: [{ type: "text", text: "hi" }] });
+    const childBody = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "echo", arguments: { text: "from child" } } });
+    const child = await fetch(entry.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", Authorization: entry.headers.Authorization, "X-Forge-Call": "child_call_7", "X-Forge-Session": "root_session", "X-Forge-Agent": "child_session" }, body: childBody });
+    expect(child.status).toBe(200);
+    expect(bridge.takeResult("child_session", "child_call_7")).toMatchObject({ content: [{ type: "text", text: "from child" }] });
+    expect(bridge.takeResult("root_session", "child_call_7")).toBeUndefined();
   });
   test("discovery works without a parent call and rewrite is request scoped", async () => {
     const root = await mkdtemp(join(tmpdir(), "bridge-discovery-"));
