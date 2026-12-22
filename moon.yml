@@ -8,6 +8,7 @@ tasks:
       - "packages/core/dist"
       - "packages/mastra/dist"
       - "packages/claude-agent-sdk/dist"
+      - "packages/forge/dist"
       - "packages/ai-sdk/dist"
       - "packages/langchain-js/dist"
   "install-local":

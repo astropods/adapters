@@ -1,0 +1,5 @@
+#!/bin/sh
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BUN_BIN=$(command -v bun)
+if [ -z "$BUN_BIN" ]; then BUN_BIN="$HOME/.bun/bin/bun"; fi
+exec "$BUN_BIN" "$SCRIPT_DIR/fake-forge.ts" "$@"

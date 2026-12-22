@@ -1,0 +1,187 @@
+import { createInterface } from "node:readline";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const scenario = process.env.FAKE_FORGE_SCENARIO ?? "text";
+const args = process.argv.slice(2);
+if (args[0] === "mcp") {
+  await mcpCommand(args.slice(1));
+  process.exit(0);
+}
+const reader = createInterface({ input: process.stdin });
+const iterator = reader[Symbol.asyncIterator]();
+const pendingReads: Array<(value: IteratorResult<string>) => void> = [];
+const lines: string[] = [];
+function nextLine(): Promise<IteratorResult<string>> {
+  if (lines.length) return Promise.resolve({ done: false, value: lines.shift()! });
+  return new Promise((resolve) => pendingReads.push(resolve));
+}
+void (async () => {
+  for await (const line of reader) {
+    const waiter = pendingReads.shift();
+    if (waiter) waiter({ done: false, value: line });
+    else lines.push(line);
+  }
+  for (const waiter of pendingReads.splice(0)) waiter({ done: true, value: undefined as any });
+})();
+function send(value: unknown): void { process.stdout.write(`${JSON.stringify(value)}\n`); }
+function reply(id: unknown, result: unknown): void { send({ jsonrpc: "2.0", id, result }); }
+function errorReply(id: unknown, code: number, message: string): void { send({ jsonrpc: "2.0", id, error: { code, message } }); }
+let sessionId = "11111111-1111-4111-8111-111111111111";
+let counter = 0;
+const turnCounts = new Map<string, number>();
+const counterFile = process.env.FAKE_FORGE_COUNTER_FILE;
+if (counterFile && await Bun.file(counterFile).exists()) {
+  try { Object.assign(turnCounts, JSON.parse(await Bun.file(counterFile).text())); } catch {}
+}
+let cancelled = false;
+async function nextRequest(): Promise<any | undefined> {
+  const next = await nextLine();
+  if (next.done || !next.value.trim()) return undefined;
+  const request = JSON.parse(next.value);
+  if (request.method === "session/cancel") {
+    cancelled = true;
+    return nextRequest();
+  }
+  if (request.method === "$/cancel_request") return nextRequest();
+  return request;
+}
+async function inbound(id: string): Promise<any> {
+  for (;;) {
+    const request = await nextRequest();
+    if (!request) throw new Error("client disconnected before permission response");
+    if (request.id === id && !request.method) return request;
+  }
+}
+for (;;) {
+  const request = await nextRequest();
+  if (!request) break;
+  if (scenario === "crash" && request.method === "session/prompt") process.exit(17);
+  if (scenario === "slow-start" && request.method === "initialize") await Bun.sleep(2_000);
+  if (request.method === "initialize") {
+    reply(request.id, {
+      protocolVersion: 1,
+      agentInfo: { name: "forge", version: scenario === "old-forge" ? "2.6.4" : "2.7.0" },
+      agentCapabilities: {
+        loadSession: true,
+        ...(scenario === "old-forge" ? {} : { _meta: { forge: { sdk: 1, features: ["session-meta", "usage", "mcp-metadata", "tool-identity", "permission-reason", "resume-close", "modes", "config-options", "client-hooks"] } } }),
+      },
+      sessionCapabilities: { resume: true, close: true },
+      authMethods: [],
+    });
+  } else if (request.method === "session/new") {
+    reply(request.id, { sessionId, modes: { availableModes: [{ id: "strict", name: "Strict" }, { id: "yolo", name: "Yolo" }], currentModeId: "strict" } });
+  } else if (request.method === "session/resume" || request.method === "session/load") {
+    sessionId = request.params.sessionId;
+    reply(request.id, {});
+  } else if (request.method === "session/prompt") {
+    await playPrompt(request);
+  } else if (request.method === "session/set_mode") {
+    reply(request.id, {});
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: request.params.modeId } } });
+  } else if (request.method === "session/set_config_option" || request.method === "session/close") {
+    reply(request.id, {});
+  } else if (request.id !== undefined) {
+    errorReply(request.id, -32601, `unknown ${request.method}`);
+  }
+}
+async function playPrompt(request: any): Promise<void> {
+  if (counterFile && await Bun.file(counterFile).exists()) {
+    try { for (const [id, count] of Object.entries(JSON.parse(await Bun.file(counterFile).text()))) turnCounts.set(id, Number(count)); } catch {}
+  }
+  process.env.FORGE_PARENT_SESSION = sessionId;
+  const turn = (turnCounts.get(sessionId) ?? 0) + 1;
+  turnCounts.set(sessionId, turn);
+  counter = turn;
+  if (counterFile) await Bun.write(counterFile, JSON.stringify(Object.fromEntries(turnCounts)));
+  if (scenario === "rpc-error") return errorReply(request.id, -32603, "scripted turn failure");
+  if (scenario === "structured") {
+    const output = await mcpCall("structured_output", "StructuredOutput", { value: { answer: "structured answer" } }, "call_structured_1");
+    update({ sessionUpdate: "tool_call", toolCallId: "call_structured_1", messageId: `msg_${turn}_1`, title: "StructuredOutput", kind: "other", status: "pending", rawInput: { command: "forge mcp call structured_output StructuredOutput" }, _meta: { forge: { mcp: { server: "structured_output", tool: "StructuredOutput", arguments: { value: { answer: "structured answer" } } } } } });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "call_structured_1", status: output.isError ? "failed" : "completed", rawOutput: { exitCode: output.isError ? 1 : 0, output: output.content?.[0]?.text ?? "" } });
+  }
+  if (scenario === "slow" || scenario === "interrupt") {
+    update({ sessionUpdate: "agent_message_chunk", messageId: `msg_${turn}_1`, content: { type: "text", text: "working" } });
+    for (;;) {
+      const next = await nextLine();
+      if (next.done) return;
+      const inboundRequest = JSON.parse(next.value);
+      if (inboundRequest.method === "session/cancel") {
+        reply(request.id, { stopReason: "cancelled", _meta: { forge: { status: "cancelled", turns: 1 } } });
+        return;
+      }
+    }
+  }
+  const useTools = ["tool", "permission-allow", "permission-deny", "mcp", "partial", "client-hook"].includes(scenario);
+  const text = scenario === "text" ? "hello from forge" : scenario === "multi-turn" ? `answer ${turn}` : scenario === "structured" ? "structured answer" : "tool finished";
+  const messageId = `msg_${turn}_1`;
+  update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
+  if (useTools) {
+    const isMcp = scenario === "mcp";
+    const id = isMcp ? "call_mcp_1" : "call_bash_1";
+    if (scenario === "client-hook") {
+      const hookId = `hook_${turn}`;
+      send({ jsonrpc: "2.0", id: hookId, method: "_forge/pre_tool_use", params: { sessionId, toolCallId: id, tool: "Bash", input: { command: "printf forged" } } });
+      await inbound(hookId);
+    }
+    const tool = isMcp ? { name: "Bash", input: { command: "forge mcp call demo echo '{\"text\":\"hi\"}'" } } : { name: "Bash", input: { command: "printf forged" } };
+    update({
+      sessionUpdate: "tool_call", toolCallId: id, messageId, title: tool.input.command, kind: "execute", status: "pending", rawInput: tool.input,
+      _meta: { forge: { tool, ...(isMcp ? { mcp: { server: "demo", tool: "echo", arguments: { text: "hi" } } } : {}) } },
+    });
+    if (scenario === "permission-allow" || scenario === "permission-deny") {
+      const permissionId = `permission_${turn}`;
+      send({
+        jsonrpc: "2.0", id: permissionId, method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { toolCallId: id, messageId, title: tool.input.command, kind: "execute", status: "pending", rawInput: tool.input, _meta: { forge: { tool } } },
+          options: [{ optionId: "allow_once", kind: "allow_once", name: "Allow once" }, { optionId: "allow_always", kind: "allow_always", name: "Always" }, { optionId: "reject_once", kind: "reject_once", name: "Deny" }],
+        },
+      });
+      const answer = await inbound(permissionId);
+      if (answer.result?.outcome?.optionId === "reject_once" || answer.result?.outcome?.outcome?.optionId === "reject_once") {
+        update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "failed", rawOutput: { exitCode: 126, output: answer.result?._meta?.forge?.reason ?? "denied" } });
+      } else update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", rawOutput: { exitCode: 0, output: "forged" } });
+    } else if (isMcp) {
+      const output = await mcpCall("demo", "echo", { text: "hi" }, id);
+      update({ sessionUpdate: "tool_call_update", toolCallId: id, status: output.isError ? "failed" : "completed", rawOutput: { exitCode: output.isError ? 1 : 0, output: output.content?.map((b: any) => b.text ?? JSON.stringify(b)).join("\n") ?? "" } });
+    } else update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", rawOutput: { exitCode: 0, output: "forged" } });
+  }
+  const status = scenario === "max-turns" ? "max_turns" : cancelled ? "cancelled" : "done";
+  update({
+    sessionUpdate: "usage_update", messageId, used: 12, size: 200_000, cost: scenario === "budget" ? 2 : 0.002,
+    _meta: { forge: { messageId, model: "stub-model", input: 10, output: 2, cache_read: 0, cache_write: 0, stop: "end_turn", ttft_ms: 1 } },
+  });
+  reply(request.id, {
+    stopReason: status === "max_turns" ? "max_turn_requests" : status === "cancelled" ? "cancelled" : "end_turn",
+    _meta: { forge: { status, turns: 1, usage: { input: 10, output: 2, cache_read: 0, cache_write: 0, cost: 0.002 } } },
+  });
+}
+function update(value: Record<string, unknown>): void {
+  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: value } });
+}
+async function mcpCommand(args: string[]): Promise<void> {
+  if (args[0] === "list") { console.log("demo: 1 tools — echo"); return; }
+  if (args[0] === "schema") { console.log(JSON.stringify({ type: "object", properties: { text: { type: "string" } }, required: ["text"] })); return; }
+  if (args[0] === "call") {
+    const output = await mcpCall(args[1], args[2], JSON.parse(args[3] ?? "{}"), process.env.FORGE_PARENT_CALL ?? "direct");
+    console.log(output.content?.map((b: any) => b.text ?? JSON.stringify(b)).join("\n") ?? "");
+    if (output.isError) process.exitCode = 1;
+  }
+}
+async function mcpCall(server: string, tool: string, args: Record<string, unknown>, callId: string): Promise<any> {
+  const config = JSON.parse(readFileSync(join(process.env.FORGE_HOME!, "config.json"), "utf8"));
+  const entry = config.mcpServers[server];
+  process.env.FORGE_PARENT_SESSION = sessionId;
+  process.env.FORGE_PARENT_CALL = callId;
+  const headers = Object.fromEntries(Object.entries(entry.headers as Record<string, string>).map(([name, value]) => [name, value.replace(/\$\{([^}]+)\}/g, (_, key) => process.env[key] ?? "")]));
+  const response = await fetch(entry.url, {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: "mcp-call-1", method: "tools/call", params: { name: tool, arguments: args } }),
+  });
+  if (!response.ok) return { isError: true, content: [{ type: "text", text: `HTTP ${response.status}: ${await response.text()}` }] };
+  const payload = await response.json() as any;
+  return payload.result ?? { isError: true, content: [{ type: "text", text: JSON.stringify(payload.error) }] };
+}

@@ -1,0 +1,59 @@
+{
+  "name": "@astropods/adapter-forge",
+  "license": "Apache-2.0",
+  "version": "0.1.0",
+  "description": "Claude Agent SDK drop-in adapter that runs Postman Forge over ACP, with OpenTelemetry and Astro serve() support.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "test:types": "tsc -p tests/types/tsconfig.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/astropods/adapters.git",
+    "directory": "packages/forge"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "dependencies": {
+    "@astropods/adapter-core": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@opentelemetry/api": "^1.9.0",
+    "ajv": "^8.17.1",
+    "@anthropic-ai/sdk": "^0.110.0"
+  },
+  "peerDependencies": {
+    "zod": "^3.25 || ^4"
+  },
+  "peerDependenciesMeta": {
+    "zod": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.193",
+    "@types/bun": "^1.3.5",
+    "typescript": "^5.3.0",
+    "zod": "^4.3.6"
+  }
+}
