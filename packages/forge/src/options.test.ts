@@ -39,7 +39,10 @@ describe("environment", () => {
     process.env.FORGE_APPROVAL = "yolo";
     const environment = createQueryEnvironment(normalizeOptions({ cwd: root, permissionMode: "plan", persistSession: false, model: "m" }));
     cleanup.push(() => environment.cleanup());
-    expect(environment.env.FORGE_PARENT_SESSION).toBeUndefined();
+    expect(environment.env.FORGE_PARENT_SESSION).toBe("");
+    expect(environment.env.FORGE_PARENT_CALL).toBe("");
+    expect(environment.env.FORGE_FROM).toBe("");
+    expect(environment.env.FORGE_AGENT_PROFILE).toBe("root");
     expect(environment.env.FORGE_APPROVAL).toBeUndefined();
     expect(environment.env.FORGE_NO_AGENTS_MD).toBe("1");
     expect(environment.env.FORGE_SESSION_DIR).toContain(environment.root);

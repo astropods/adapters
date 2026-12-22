@@ -63,8 +63,9 @@ export function createQueryEnvironment(options: NormalizedOptions): QueryEnviron
     env,
     config,
     updateMcpServers(servers) {
-      config.mcpServers = servers;
-      writeConfig(home, config);
+      const latest = JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as Record<string, unknown>;
+      Object.assign(environment.config, latest, { mcpServers: servers });
+      writeConfig(home, environment.config);
     },
     cleanup() {
       if (ephemeral) rmSync(sessionDir, { recursive: true, force: true });
@@ -83,6 +84,10 @@ function childEnvironment(
   for (const key of [...LINEAGE, ...ANTHROPIC_KEYS]) delete env[key];
   env.FORGE_HOME = home;
   env.FORGE_SESSION_DIR = sessionDir;
+  env.FORGE_PARENT_SESSION = "";
+  env.FORGE_PARENT_CALL = "";
+  env.FORGE_FROM = "";
+  env.FORGE_AGENT_PROFILE = "root";
   if (testProvider(options)) {
     const credentials = join(homedir(), ".forge", "credentials.json");
     if (existsSync(credentials)) env.FORGE_CREDENTIALS_PATH = credentials;

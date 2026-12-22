@@ -62,6 +62,7 @@ export class ForgeQuery implements Query {
   private promptError?: Error;
   private cost = 0;
   private budgetExceeded = false;
+  private interrupted = false;
   private done = false;
   private failure?: Error;
   private closing = false;
@@ -164,6 +165,10 @@ export class ForgeQuery implements Query {
   }
   async interrupt(): Promise<undefined> {
     this.client?.interrupt();
+    this.interrupted = true;
+    this.controller.abort(new AbortError());
+    this.inputDone = true;
+    this.poke();
     return undefined;
   }
   async setPermissionMode(mode: Parameters<Query["setPermissionMode"]>[0]): Promise<void> {
@@ -298,7 +303,10 @@ export class ForgeQuery implements Query {
       }
       await this.hooks.run("SessionEnd", this.hookInput("SessionEnd", { reason: "other" }) as HookInput);
     } catch (error) {
-      this.failure = this.controller.signal.aborted ? new AbortError() : error instanceof Error ? error : new Error(String(error));
+      if (this.interrupted) {
+        this.emit(this.assembler.result({ stopReason: "cancelled", _meta: { forge: { status: "cancelled" } } }, Date.now(), 0, false));
+        this.promptResult = { stopReason: "cancelled", _meta: { forge: { status: "cancelled" } } };
+      } else this.failure = this.controller.signal.aborted ? new AbortError() : error instanceof Error ? error : new Error(String(error));
       this.telemetry.end(this.failure);
     } finally {
       await this.closeResources();

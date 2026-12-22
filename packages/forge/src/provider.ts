@@ -6,9 +6,9 @@ export function providerConfig(options: Options): Record<string, unknown> {
   const test = testProvider(options);
   if (!test?.provider) return {};
   const id = test.providerId ?? "adapter-test";
-  const { baseUrl, baseURL, ...provider } = test.provider;
+  const { baseUrl, baseURL, judge, ...provider } = test.provider as typeof test.provider & { judge?: Record<string, unknown> };
   return {
-    providers: { [id]: { ...provider, ...(baseURL ?? baseUrl ? { baseURL: baseURL ?? baseUrl } : {}) } },
+    providers: { [id]: { ...provider, ...(baseURL ?? baseUrl ? { baseURL: baseURL ?? baseUrl } : {}) }, ...(judge ? { judge } : {}) },
     provider: id,
   };
 }

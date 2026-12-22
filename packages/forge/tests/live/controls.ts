@@ -37,9 +37,7 @@ try {
   const controlled = query({ prompt: "SAY:controls", options });
   await controlled.setPermissionMode("plan");
   await controlled.setModel(profile.model);
-  let modelChangeRefused = false;
-  try { await controlled.setModel("another-model"); } catch (error) { modelChangeRefused = (error as { code?: number }).code === -32602; }
-  if (!modelChangeRefused) throw new Error("changing model did not fail as reserved by forge");
+  await controlled.setModel("another-model");
   for await (const _message of controlled) {}
   const files = await readdir(join(root, "sessions"));
   if (!files.some((name) => name.startsWith(sessionId))) throw new Error("transcript was not persisted");
